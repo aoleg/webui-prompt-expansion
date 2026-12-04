@@ -160,11 +160,20 @@ def open_decoder(transformer, capacity: int, dtype: Optional[torch.dtype] = None
     return Decoder(transformer, capacity, dtype=dtype, rows=rows, pads=pads)
 
 
+def _all_zero(module, hidden: int, device: torch.device, dtype: Optional[torch.dtype]) -> bool:
+    """Whether a head module's weights are all zero (as Forge's loader leaves a head the file did not hold): its answer
+    to a vector of ones is zero everywhere. One product, through the module's own forward, so every format resolves."""
+    with torch.inference_mode():
+        logits = module(torch.ones((1, hidden), device=device, dtype=dtype or execution_dtype(device)))
+        return not bool(torch.isfinite(logits).any()) or float(logits.float().abs().max()) == 0.0
+
+
 class Head:
     """Hidden state to vocabulary logits. Holds device memory: call release() when the batch is done.
 
     Three sources, in this order: an lm_head that Forge loaded with the encoder; the input embedding table when
-    the encoder ties the two; `head_file`, an encoder file that still contains the head Forge dropped.
+    the encoder ties the two; `head_file`, an encoder file that still contains the head Forge dropped. With an lm_head
+    module, `head_file` is read only when the module's weights are all zero.
     """
 
     def __init__(self, transformer, tied: bool, dtype: Optional[torch.dtype] = None, head_file: Optional[str] = None):
@@ -174,6 +183,14 @@ class Head:
         self.weight = None
         self.checked = False
         if self.module is not None:
+            if head_file and _all_zero(self.module, stack.config.hidden_size, encoder_device(transformer), dtype):
+                # Forge built the head and the encoder file had none to put in it (Ideogram 4's own Qwen3-VL 8B
+                # file): the model's own head is read from the file the adapter found for it
+                from .headfile import load_head
+
+                device = encoder_device(transformer)
+                self.module = None
+                self.weight = load_head(head_file, device, dtype or execution_dtype(device))
             return
         if not tied:
             if not head_file:

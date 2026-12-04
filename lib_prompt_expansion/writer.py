@@ -44,11 +44,14 @@ def split_reasoning(raw: str, thinking: bool) -> str:
 class Writer:
     """Use as a context manager around all requests of one job: the head is built once and released at the end."""
 
-    def __init__(self, adapter: Adapter):
+    def __init__(self, adapter: Adapter, lora=None):
+        """lora: a magiclora.MagicLora to add to the language model for this session (Ideogram's Magic Prompt), or None."""
         self.adapter = adapter
+        self.lora = lora
         self.head: Optional[Head] = None
         self._mode = None
         self._kernel: Optional[list] = None  # the layers switched to the int8 kernel; None = not decided yet
+        self._side = None  # the LoRA's side path while it is on
 
     def __enter__(self):
         # The whole session runs in inference mode, as Forge's own encode path does. Forge creates a model's
@@ -73,13 +76,19 @@ class Writer:
             mode.__exit__(None, None, None)
 
     def __exit__(self, *_):
-        if self._kernel:
-            int8kernel.switch_off(self._kernel)
-        self._kernel = None
-        if self.head is not None:
-            self.head.release()
-            self.head = None
-        self._leave()
+        try:
+            # the LoRA wraps the forward the kernel left, so it comes off first, putting the kernel's back
+            if self._side is not None:
+                side, self._side = self._side, None
+                side.off()
+        finally:
+            if self._kernel:
+                int8kernel.switch_off(self._kernel)
+            self._kernel = None
+            if self.head is not None:
+                self.head.release()
+                self.head = None
+            self._leave()
         return False
 
     def write_many(
@@ -122,6 +131,11 @@ class Writer:
             stack = getattr(adapter.transformer, "model", None)
             wanted = int8_kernel and getattr(stack, "layers", None) is not None
             self._kernel = int8kernel.switch_on(stack, execution_dtype(next(adapter.transformer.parameters()).device)) if wanted else []
+        if self.lora is not None and self._side is None:
+            # after the kernel, so that the LoRA's term is added to what the kernel computes; on the encoder's device
+            # before any step is recorded (replay.py records the layers' forward as it is)
+            device = next(adapter.transformer.parameters()).device
+            self._side = self.lora.switch_on(adapter.transformer, device, execution_dtype(device))
         passes = [range(start, min(start + rows_per_pass, len(users))) for start in range(0, len(users), rows_per_pass)]
         written: list[Written] = []
         stopped = False

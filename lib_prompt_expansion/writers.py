@@ -24,7 +24,7 @@ from typing import Iterable, Optional
 from . import molmo
 from .generator import UnsupportedEncoder
 
-SCHEMA = 2  # of what is remembered about a file; a change of the rules here must raise it
+SCHEMA = 3  # of what is remembered about a file; a change of the rules here or in magiclora.header_facts must raise it
 STORE_KEY = "files"
 
 
@@ -159,8 +159,9 @@ def read_header(path: str) -> tuple[dict, dict]:
         if size > 100_000_000:
             raise ValueError("not a safetensors header")
         raw = handle.read(size)
-    # nearly every file is told apart here, without parsing: a T5 or a CLIP has no table of this name and no head
-    if b"embed_tokens.weight" not in raw and molmo.EMBEDDING.encode("ascii") not in raw and HEAD.encode("ascii") not in raw:
+    # nearly every file is told apart here, without parsing: a T5 or a CLIP has no table of this name, no head and no
+    # LoRA matrices (what a file is as Ideogram's Magic Prompt LoRA is remembered here too, magiclora.py)
+    if b"embed_tokens.weight" not in raw and molmo.EMBEDDING.encode("ascii") not in raw and HEAD.encode("ascii") not in raw and b"lora_" not in raw:
         return {}, {}
     tensors = json.loads(raw)
     metadata = tensors.pop("__metadata__", None) or {}
@@ -169,10 +170,12 @@ def read_header(path: str) -> tuple[dict, dict]:
 
 def _entry(path: str) -> dict:
     """What is remembered about a file: {"said": what describe() says or None, "head": the shape of an output head
-    in it or None}."""
+    in it or None, "magic": what it is as Ideogram's Magic Prompt LoRA (magiclora.header_facts) or None}."""
+    from . import magiclora
+
     tensors, metadata = read_header(path)
     shape = (tensors.get(HEAD) or {}).get("shape")
-    return {"said": describe(tensors, metadata) if tensors else None, "head": list(shape) if shape else None}
+    return {"said": describe(tensors, metadata) if tensors else None, "head": list(shape) if shape else None, "magic": magiclora.header_facts(tensors, metadata) if tensors else None}
 
 
 # --- remembering ----------------------------------------------------------------------------------------------
@@ -238,7 +241,7 @@ def _known(path: str) -> Optional[dict]:
         if isinstance(kept, (list, tuple)) and len(kept) == 3 and (kept[0], kept[1]) == stamp[1:] and isinstance(kept[2], dict):
             entry = kept[2]
         else:
-            entry = {"said": None, "head": None}
+            entry = {"said": None, "head": None, "magic": None}
             if str(path).lower().endswith((".safetensors", ".sft")):
                 try:
                     headers_read += 1

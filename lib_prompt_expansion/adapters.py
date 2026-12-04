@@ -74,7 +74,9 @@ SPECS = {
             licence="Apache 2.0",
         ),
     ),
-    "Qwen3VL": Spec("Qwen3-VL", tied=None, think="never"),
+    # The 8B model's head as Qwen published it: Ideogram ships it as lm_head.safetensors beside the Magic Prompt LoRA,
+    # for Ideogram 4's own encoder file, which was saved without one (Forge then builds the head and leaves it at zero).
+    "Qwen3VL": Spec("Qwen3-VL", tied=None, think="never", own_heads=("ec17e5f40228364d626e8c720ff15a41a3e913c5c1279e561c9ea4952ec8dced",)),
     # Qwen3.5 reasons by default and at great length (1,536 tokens were not enough for one image request on the
     # MOSS-Image encoder), so its reasoning block is always closed and thinking is not offered.
     "Qwen35_9B": Spec("Qwen3.5 9B", tied=False, think="closed"),
@@ -100,7 +102,7 @@ class Adapter:
     stop_ids: tuple[int, ...]
     patcher: Any = None  # Forge's model patcher for the text encoder, to load it on the device
     pad_id: int = QWEN_PAD_ID  # fills the left of shorter rows in a batched pass; never attended to
-    head_file: Optional[str] = None  # the file to read a separate output head from
+    head_file: Optional[str] = None  # the file to read a separate output head from; with an lm_head module, only if its weights are all zero
     head_borrowed: bool = False  # the head comes from another model's file, not from the loaded encoder's own
     think: str = "optional"  # see Spec.think
     head_download: Optional[HeadDownload] = None  # see Spec.head_download
@@ -122,8 +124,18 @@ class Adapter:
 
 
 def _engines(sd_model):
-    for name, value in getattr(sd_model, "__dict__", {}).items():
-        if name.startswith("text_processing_engine") and value is not None:
+    """The model's text engines: Forge's own (`text_processing_engine*`) first, then any other attribute shaped like
+    one (a text encoder with a transformer, a tokenizer with a Hugging Face tokenizer), whatever an extension named
+    it: the Ideogram 4 extension keeps its engine as `text_engine_ideogram4`."""
+    seen = set()
+    attributes = list(getattr(sd_model, "__dict__", {}).items())
+    ordered = [item for item in attributes if item[0].startswith("text_processing_engine")] + [item for item in attributes if not item[0].startswith("text_processing_engine")]
+    for name, value in ordered:
+        if value is None or id(value) in seen:
+            continue
+        shaped = getattr(getattr(value, "text_encoder", None), "transformer", None) is not None and getattr(getattr(value, "tokenizer", None), "tokenizer", None) is not None
+        if name.startswith("text_processing_engine") or shaped:
+            seen.add(id(value))
             yield value
 
 
@@ -202,6 +214,15 @@ def find_adapter(sd_model, head_files: Optional[Iterable[str]] = None, library: 
                 reasons.append(reason)
                 missing = downloadable or missing
                 continue
+        elif not tied and spec.own_heads:
+            # Forge builds the head whenever the model has one, and leaves it at zero when the encoder file was saved
+            # without it (Ideogram 4's own Qwen3-VL 8B file). The model's own head, found by its fingerprint, then
+            # takes its place (generator.Head reads it only if the module's weights are all zero). Never a borrowed
+            # one: a head of the same size from Qwen3-8B writes worse, and Ideogram's LoRA was trained on this one.
+            loaded = list(loaded_files() if head_files is None else head_files)
+            shelf = list(library_files() if library is None else library)
+            candidate, borrowed = find_head(config.vocab_size, config.hidden_size, loaded, shelf, spec.own_heads)
+            head_file = candidate if candidate is not None and not borrowed else None
 
         # Through a borrowed head the reasoning mode does not work: on Qwen3-8B with the head of Qwen3-VL 8B the
         # opening tag comes out as a stray character and some answers never leave the reasoning block (with its own

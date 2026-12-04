@@ -103,6 +103,7 @@ class Writer:
         starts: Optional[list[str]] = None,
         replay: bool = True,
         int8_kernel: bool = True,
+        stop_on_loop: bool = True,
     ) -> list[Written]:
         """One answer per request, in passes of at most `rows_per_pass` requests. Request i is sampled with seeds[i].
 
@@ -114,6 +115,8 @@ class Writer:
 
         replay: write from a recorded step (replay.py). int8_kernel: run an int8 ConvRot encoder's layers through
         the fused int8 kernel while writing (int8kernel.py); decided at the first request of the session.
+        stop_on_loop: end a row that repeats a short stretch over and over (generator.LOOP_RULES). Off for JSON
+        answers, whose lists repeat their shape legitimately; the token limit ends those instead.
 
         on_progress(pass number, passes, tokens written in this pass) is called after every token step.
         After an interrupt the requests of later passes come back empty with finish "interrupted".
@@ -160,6 +163,7 @@ class Writer:
                 on_token=(lambda count, number=number: on_progress(number, len(passes), count)) if on_progress is not None else None,
                 min_new_tokens=BEGUN_MINIMUM if any(begun) else 0,
                 replay=replay,
+                stop_on_loop=stop_on_loop,
             )
             seconds = time.perf_counter() - started
             for result, start in zip(results, begun):

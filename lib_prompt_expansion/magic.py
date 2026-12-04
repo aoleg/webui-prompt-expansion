@@ -1,0 +1,274 @@
+"""Magic Prompt: Ideogram 4's own text encoder, with Ideogram's Magic Prompt LoRA on it, writes the JSON caption the
+image model reads. Two calls per prompt, as in Ideogram's pipeline:
+
+1. the brief: the request and the image's aspect ratio in, a short JSON object out whose `prompt` is a structured
+   description of the picture;
+2. the caption: that description and the ratio in, the full caption out (jsoncaption.py takes it apart and checks it).
+
+Both calls use the system prompts and the sampling that came with the LoRA. A request whose brief or caption fails
+(not JSON, cut off at the token limit, against the caption format) is tried once more with another seed; if that
+fails too the prompt is used as typed, never the brief in its place.
+
+Only with an Ideogram 4 checkpoint, and only for text to image: an img2img picture or ImageStitch's pictures make an
+edit request on a checkpoint with reference inputs, which needs the edit form of Magic Prompt (not built yet), so the
+prompts are then used as typed.
+"""
+
+import re
+from typing import Optional
+
+from . import jsoncaption, magiclora
+from . import weights as prompt_weights
+from .adapters import find_adapter, release_file_adapter
+from .generator import UnsupportedEncoder
+from .headfile import library_files, loaded_files
+from .writer import WriteOptions
+
+MODE = "Magic Prompt"
+MAX_NEW_TOKENS = 4096  # per call, as Ideogram's pipeline: long captions run past 2,000 tokens
+RETRY_SEED = 1_000_000  # added to the seed of a request's second try
+VRAM_MARGIN = 1.5e9  # bytes left free beside the passes' caches (the head's logits, the recorded step)
+
+_COMMENTS = (re.compile(r"/\*.*?\*/", re.DOTALL), re.compile(r"[^\S\n]*(#|//).*"))  # as Forge's comment remover
+load_lora = magiclora.load  # replaced in the tests
+
+
+def strip_comments(text: str) -> str:
+    for pattern in _COMMENTS:
+        text = pattern.sub("", text)
+    return text.strip()
+
+
+def edit_request(p) -> Optional[str]:
+    """Why this job is an edit request (the prompt says what to do to a picture), or None for text to image."""
+    model = getattr(p, "sd_model", None)
+    if not getattr(model, "ideogram4_references", False):
+        return None  # a checkpoint without reference inputs redraws an img2img picture from its description
+    if getattr(model, "ref_latents", None):
+        return "ImageStitch's pictures make this an edit"
+    if getattr(p, "init_images", None):
+        try:
+            from modules.shared import opts
+
+            referencing = bool(getattr(opts, "ideogram4_do_reference", True))
+        except Exception:  # noqa: BLE001 - outside Forge: the extension's default
+            referencing = True
+        if referencing:
+            return "the img2img picture makes this an edit"
+    return None
+
+
+def adapter_for(p, lora_path: str):
+    """The checkpoint's own text encoder, with the model's own head found beside the LoRA when its file has none."""
+    release_file_adapter()  # Magic Prompt never writes with a model file of its own
+    library = list(library_files()) + magiclora.beside_heads(lora_path)
+    adapter = find_adapter(getattr(p, "sd_model", None), head_files=loaded_files(), library=library)
+    if adapter.label != "Qwen3-VL 8B":
+        raise UnsupportedEncoder(f"Magic Prompt needs Ideogram 4's Qwen3-VL 8B text encoder; this checkpoint's is {adapter.label}")
+    return adapter
+
+
+def rows_for(adapter, longest: int, wanted: int) -> int:
+    """How many rows one pass may hold: as many as asked for, as long as their caches fit in the free memory."""
+    try:
+        import torch
+
+        device = next(adapter.transformer.parameters()).device
+        if device.type != "cuda":
+            return wanted
+        free, _total = torch.cuda.mem_get_info(device)
+        config = adapter.transformer.model.config
+        per_token = config.num_hidden_layers * 2 * config.num_key_value_heads * config.head_dim * 2  # k and v, bf16
+        per_row = (longest + MAX_NEW_TOKENS) * per_token
+        return max(1, min(wanted, int((free - VRAM_MARGIN) // per_row)))
+    except Exception:  # noqa: BLE001 - a guess at the room must not cost the job
+        return wanted
+
+
+def expand(p, settings, state, adapter, comments_follow, writer_factory, report, weights, cache, remember) -> None:
+    """Rewrite p.all_prompts as Ideogram 4 captions (see the module text). Called by substitute.expand, which catches."""
+    from .substitute import PerImage, join_tags, split_tags
+
+    originals = list(p.all_prompts or [])
+    if not originals:
+        report.notes.append("no prompts")
+        return
+    if not getattr(getattr(p, "sd_model", None), "is_ideogram4", False):
+        report.notes.append("Magic Prompt runs only with an Ideogram 4 checkpoint; the prompts are used as typed")
+        return
+    edit = edit_request(p)
+    if edit:
+        report.notes.append(f"{edit}, and Magic Prompt writes captions for text to image only; the prompts are used as typed")
+        return
+    try:
+        lora = load_lora(settings.magic_lora)
+    except magiclora.MagicLoraError as problem:
+        report.notes.append(f"Magic Prompt is not available: {problem}")
+        return
+    if adapter is None:
+        adapter = adapter_for(p, settings.magic_lora)
+    report.writer = f"{adapter.label} with {magiclora.LABEL}"
+
+    sampled = bool(settings.sampling.do_sample)
+    sampling = lora.sampling_options(do_sample=sampled)
+    options = WriteOptions(max_new_tokens=MAX_NEW_TOKENS, sampling=sampling)
+    import secrets
+
+    from . import substitute
+
+    start_seed = int(settings.seed) if settings.seed is not None and int(settings.seed) >= 0 else secrets.randbelow(2**32)
+    substitute.last_start_seed = start_seed
+    if sampled:
+        report.start_seed = start_seed
+    ratio = jsoncaption.aspect_ratio(getattr(p, "width", 1024) or 1024, getattr(p, "height", 1024) or 1024)
+    brief_system, caption_system = lora.system("text_to_image_brief"), lora.system("text_to_image_caption")
+    stamp = magiclora._stamp(lora.path) if lora.path else None
+
+    requests: list[Optional[str]] = []
+    tags_of: list[list] = []
+    weighted = False
+    for original in originals:
+        text, tags = split_tags(original)
+        if comments_follow:
+            text = strip_comments(text)
+        if weights:
+            stripped = prompt_weights.strip(text)
+            weighted = weighted or stripped.plain != text
+            text = stripped.plain
+        tags_of.append(tags)
+        requests.append(text if text and not jsoncaption.is_caption(text) else None)
+    if weighted:
+        report.notes.append("weights are not put back into a caption")
+    if any(jsoncaption.is_caption(split_tags(original)[0]) for original in originals):
+        report.notes.append("a prompt that already is a JSON caption is used as typed")
+
+    seeds = [start_seed + index for index in range(len(originals))]
+    keys: list[Optional[tuple]] = [
+        (MODE, stamp, id(adapter.transformer), brief_system, caption_system, ratio, request, sampling.key(), seed if sampled else None, MAX_NEW_TOKENS, comments_follow) if request else None
+        for request, seed in zip(requests, seeds)
+    ]
+    answers: dict[tuple, Optional[str]] = {}
+    todo: list[int] = []
+    for index, key in enumerate(keys):
+        if key is None or key in answers:
+            continue
+        if key in cache:
+            answers[key] = cache[key]
+            cache.move_to_end(key)
+            report.reused += 1
+        else:
+            answers[key] = None
+            todo.append(index)
+    report.reused += sum(1 for key in keys if key is not None) - len(answers)
+
+    if todo:
+        _write(settings, state, adapter, lora, writer_factory, report, options, ratio, brief_system, caption_system, requests, seeds, keys, todo, answers, remember, comments_follow)
+
+    expanded, used_seeds, sources = [], [], []
+    for original, key, seed, tags in zip(originals, keys, seeds, tags_of):
+        answer = answers.get(key) if key is not None else None
+        if answer:
+            expanded.append(join_tags(answer, tags))
+            used_seeds.append(seed if sampled else None)
+            sources.append(original)
+            report.expanded += 1
+        else:
+            expanded.append(original)
+            used_seeds.append(None)
+            sources.append(None)
+            report.kept += 1
+    if not report.expanded:
+        return
+
+    p.all_prompts = expanded
+    p.main_prompt = expanded[0]
+    report.weighted = False  # a caption carries no weights
+    hires = getattr(p, "all_hr_prompts", None)
+    if hires and len(hires) == len(originals):
+        p.all_hr_prompts = [new if old == original else old for old, original, new in zip(hires, originals, expanded)]
+    extra = p.extra_generation_params
+    extra["Prompt expansion"] = PerImage(expanded, [MODE if source is not None else None for source in sources])
+    wrote = f"{adapter.label} with {magiclora.LABEL} ({lora.name})"
+    extra["Expansion writer"] = PerImage(expanded, [wrote if source is not None else None for source in sources])
+    if sampled:
+        extra["Expansion seed"] = PerImage(expanded, used_seeds)
+    extra["Expansion source"] = PerImage(expanded, sources)
+
+
+def _write(settings, state, adapter, lora, writer_factory, report, options, ratio, brief_system, caption_system, requests, seeds, keys, todo, answers, remember, comments_follow):
+    import time
+
+    def should_stop() -> bool:
+        return bool(state is not None and (getattr(state, "interrupted", False) or getattr(state, "skipped", False) or getattr(state, "stopping_generation", False)))
+
+    speed = {name: False for name in ("replay", "int8_kernel") if not getattr(settings, name, True)}
+    interrupted = False
+    tokens = 0
+    problems: dict[int, str] = {}  # row -> why its last try failed
+
+    def run(session, stage, system, users, row_seeds):
+        """One call for these rows (in passes), returning the results; counts tokens."""
+        nonlocal interrupted, tokens
+
+        def progress(number, passes, count):
+            if state is not None:
+                state.textinfo = f"Magic Prompt: {stage}, pass {number} of {passes}, {count} tokens"
+
+        longest = max(len(adapter.encode(adapter.prompt(system, user))) for user in users)
+        rows = rows_for(adapter, longest, max(1, int(settings.rows_per_pass)))
+        results = session.write_many(system, users, options, row_seeds, rows_per_pass=rows, should_stop=should_stop, on_progress=progress, stop_on_loop=False, **speed)
+        tokens += sum(int(getattr(result, "tokens", 0) or 0) for result in results)
+        if any(result.finish == "interrupted" for result in results):
+            interrupted = True
+        return results
+
+    def attempt(session, rows: list[int], extra_seed: int) -> dict[int, Optional[str]]:
+        """Both calls for these rows; the caption of each row that came through, else None."""
+        out = {row: None for row in rows}
+        briefs = run(session, "briefs" if not extra_seed else "briefs, second try", brief_system, [jsoncaption.user_turn(ratio, requests[row]) for row in rows], [seeds[row] + extra_seed for row in rows])
+        if interrupted:
+            return out
+        described = {}
+        for row, result in zip(rows, briefs):
+            text, problem = jsoncaption.brief(result.text) if result.finish == "stop" else (None, f"the brief {'was cut off' if result.finish == 'length' else 'ended: ' + result.finish}")
+            if text is None:
+                problems[row] = problem
+            else:
+                described[row] = text
+        if not described:
+            return out
+        order = list(described)
+        captions = run(session, "captions" if not extra_seed else "captions, second try", caption_system, [jsoncaption.user_turn(ratio, described[row]) for row in order], [seeds[row] + extra_seed for row in order])
+        if interrupted:
+            return out
+        for row, result in zip(order, captions):
+            text, problem = jsoncaption.caption(result.text) if result.finish == "stop" else (None, "the caption was cut off at the token limit" if result.finish == "length" else f"the caption ended: {result.finish}")
+            if text is None:
+                problems[row] = problem
+            else:
+                problems.pop(row, None)
+                out[row] = jsoncaption.neutralise(text, comments_follow)
+        return out
+
+    started = time.perf_counter()
+    with writer_factory(adapter, lora=lora) as session:
+        done = attempt(session, todo, 0)
+        again = [row for row in todo if done[row] is None]
+        if again and not interrupted:
+            done.update(attempt(session, again, RETRY_SEED))
+    report.writing = time.perf_counter() - started
+    report.tokens = tokens
+    if state is not None:
+        state.textinfo = None
+    if comments_follow and any(done.values()):
+        report.notes.append("Forge's comment remover runs after this extension, so the captions' colours (#RRGGBB) were left out; Settings > Callbacks can put it first")
+    failed: dict[str, int] = {}
+    for row in todo:
+        if done[row] is None and row in problems:
+            failed[problems[row]] = failed.get(problems[row], 0) + 1
+    if failed:
+        report.notes.append("kept as typed after two tries: " + ", ".join(f"{problem} ({count})" if count > 1 else problem for problem, count in failed.items()))
+    for row in todo:
+        answers[keys[row]] = done[row]
+        if done[row] is not None or not interrupted:  # a request the interrupt cut short is written again next time
+            remember(keys[row], done[row])

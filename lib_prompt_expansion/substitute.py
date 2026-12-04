@@ -47,6 +47,7 @@ class Settings:
     int8_kernel: bool = True  # int8 ConvRot encoders write through the fused int8 kernel (int8kernel.py)
     writer_file: str = ""  # a model file of its own to write with (adapters.file_adapter); empty: the checkpoint's text encoder
     after_writing: str = "keep"  # what becomes of a writer of its own when the prompts are written: keep, ram, release (adapters.after_writing)
+    magic_lora: str = ""  # Ideogram's Magic Prompt LoRA: with a file here the prompts become Ideogram 4 captions (magic.py)
 
 
 @dataclass
@@ -175,6 +176,11 @@ def expand(
 
 def _expand(p, settings, state, adapter, comments_follow, writer_factory, report, weights=True):
     global last_start_seed
+    if getattr(settings, "magic_lora", ""):
+        from . import magic
+
+        magic.expand(p, settings, state, adapter, comments_follow, writer_factory, report, weights, _cache, _remember)
+        return
     originals = list(p.all_prompts or [])
     if not originals:
         report.notes.append("no prompts")

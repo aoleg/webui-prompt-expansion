@@ -76,6 +76,43 @@ Expanded prompt of the right image:
 
 What you get. Both texts begin with the typed prompt, word for word, and go on in plain statements: what a thing is, its colour, its material, where it is. Each seed decides for itself where the square is, and the lettering follows. The left text put it in a German-speaking town: a bakery, an inn, a street sign and the tram's destination, all in German, and the model drew them as written: one letter of the destination came out slightly malformed, and the street sign is too small to read. The German is mostly right ("Kleiner Bäckerei" should be "Kleine Bäckerei", and the destination is an invented word). The right text chose English: the line and destination on the roof board, a poster, a shop sign and the tram's number plate.
 
+### Ideogram 4: as typed and with Magic Prompt
+
+![Ideogram 4, four prompts as typed and with Magic Prompt, same seeds](img/ideogram4_magic_prompt.jpg)
+
+Ideogram 4's distilled checkpoint in int8, through the [Ideogram 4 extension](https://github.com/aoleg/forge-neo-ideogram): 12 steps, CFG 1, Euler with the Ideogram 4 Edit schedule, 1024 x 1024, the same seed in each row, one try each. On the right the prompt was rewritten by [Magic Prompt](#ideogram-4-magic-prompt) (expansion seed 7) into one of Ideogram's JSON captions; the prompts are under the rows.
+
+Caption of the tram, as Magic Prompt wrote it (shown indented here; the prompt is one line of 3,564 characters):
+
+<details>
+<summary>The caption</summary>
+
+```json
+{
+ "high_level_description": "A 35mm film photograph of a Soviet-era trolleybus pulling into a tram stop on snow-covered Nevsky Prospekt in Leningrad in 1975, with apartment buildings flanking the street and a lone pedestrian walking away in the cold.",
+ "compositional_deconstruction": {
+  "background": "A winter morning in Leningrad in 1975, captured on 35mm film with a cool-neutral palette of pale grey sky, snow-white ground, and muted cream tones. Soft overcast daylight with no harsh shadows, gentle snowfall visible as faint particles drifting through the air, and mild atmospheric haze softening the distant facades. The street recedes diagonally toward a vanishing point in the upper-left third. Fine medium film grain across the frame with slight desaturation characteristic of 1970s Soviet documentary photography.",
+  "elements": [
+   {"type": "obj", "desc": "Two-story Leningrad apartment buildings flanking the street on both sides, pale grey concrete facades with rows of small rectangular windows. Snow piled against the lower walls along the curb. Mild atmospheric haze softens the facades in the deep background."},
+   {"type": "obj", "desc": "Bare birch trees lining the sidewalk along the right side of the street, slender white trunks with dark vertical bark markings, branches dusted with snow, receding into the distance."},
+   {"type": "obj", "desc": "Snow-covered Nevsky Prospekt running diagonally through the frame, packed snow along the tram tracks and curbs. The tracks cut diagonally from the lower-left toward the upper-right vanishing point."},
+   {"type": "obj", "desc": "A distant figure in a fur hat shoveling snow near a doorway on the left side of the street, small in scale, bundled against the cold, facing away from the camera toward the doorway."},
+   {"type": "obj", "desc": "A single tram stop shelter on the right side of the street, wooden bench with a small sign mounted above it, snow piled on its pitched roof. Small in scale, receding with the street perspective."},
+   {"type": "obj", "desc": "Soviet-era trolleybus, the focal subject, anchored slightly right of center and moving in from the right edge of the frame, in three-quarter front view angled toward the camera. Boxy Leningrad trolleybus silhouette, deep teal-green upper body with a cream lower panel, tall vertical windshield, single front headlight cluster with faint halation, overhead trolley poles gripping the catenary wires above, faint snow dusted across the roof and bumper."},
+   {"type": "obj", "desc": "Cream enamel signboard mounted above the trolleybus windshield, rectangular with rounded corners and framed by a thin black border, the primary signage element on the vehicle."},
+   {"type": "obj", "desc": "A lone pedestrian walking away from the camera down the street toward the vanishing point in the upper-left third, small in scale, in three-quarter rear view. Long dark coat and wide-brimmed felt hat, bundled against the cold, gaze directed forward down the street."},
+   {"type": "obj", "desc": "Out-of-focus snow-dusted lamppost slicing in from the lower-left foreground edge, dark metal pole with a small lantern head, blurred by proximity to the camera."},
+   {"type": "text", "text": "ЛЕНИНГРАД", "desc": "Medium-sized text on the cream enamel signboard above the trolleybus windshield, centered on the board. Bold sans-serif Cyrillic lettering in dark teal-green, horizontal, centered alignment."},
+   {"type": "text", "text": "20", "desc": "Small route number on the front of the trolleybus below the windshield, centered. Bold sans-serif Cyrillic numerals in cream against the teal-green body panel, horizontal."}
+  ]
+ }
+}
+```
+
+</details>
+
+What changes. At these settings the typed prompts already give good pictures: Ideogram 4 spells short lettering well by itself (both trams carry "ЛЕНИНГРАД"; the typed one has a garbled roof board). Magic Prompt decides the picture before it is drawn: the poster gains a layout with a saxophone, a third line and a venue; the bookshop gains a name over the door, shelf labels, a cat, a ladder and a teapot; the tram a route number, a stop shelter and passers-by; every object and every piece of lettering is placed. The writer makes things up with confidence: the tram is called a trolleybus throughout (the picture is a tram all the same, on rails), and the street is "Nevsky Prospekt", lined with birches and two-storey houses, which it is not. The dew drop kept its web and sunrise but moved to a misty meadow. Each caption costs time: about 20 to 50 seconds of writing for one prompt here, against 4.5 seconds for the picture itself; in a batch the prompts are written together (see [Ideogram 4: Magic Prompt](#ideogram-4-magic-prompt)).
+
 ## Supported text encoders
 
 | Image model | Text encoder | Notes |
@@ -86,6 +123,7 @@ What you get. Both texts begin with the typed prompt, word for word, and go on i
 | MOSS-Image | Qwen3.5 9B | |
 | P-Image-OSS (formerly P-H3-Image), and MiniMax-H3-Image run with its encoder | Qwen3-VL 4B | Through the [MiniMax H3 extension](https://github.com/aoleg/pruna-P-H3-Image-forge-neo). A better-writing encoder can be built, see below |
 | FLUX.2 Klein 9B | Qwen3-8B | Downloads its output head (1.24 GB) at first use, see below |
+| Ideogram 4 | Qwen3-VL 8B | Through the [Ideogram 4 extension](https://github.com/aoleg/forge-neo-ideogram); with Ideogram's Magic Prompt LoRA it writes Ideogram's own JSON captions, see [Ideogram 4: Magic Prompt](#ideogram-4-magic-prompt) |
 
 All six were run on real encoder files through Forge Neo's own loader.
 
@@ -158,6 +196,34 @@ The writer need not be the checkpoint's text encoder. Every file in your text en
 
 Both speed-ups below apply to a writer of its own.
 
+### Ideogram 4: Magic Prompt
+
+Ideogram 4 reads its prompt best as a structured JSON caption: a high-level description, a style, and the picture taken apart into a background and elements, lettering included. Ideogram trained a LoRA for the Qwen3-VL 8B text encoder that writes such captions from a short request, in two steps: first a brief (the medium, the scene, the elements, the lettering), then the caption from the brief. This extension runs that LoRA on the checkpoint's own text encoder, so nothing else is loaded.
+
+**The files.** Put Ideogram's `magic_prompt_lora` folder, as it comes, into a LoRA folder, for example `models/Lora/qwen3vl_8b/magic_prompt_lora/`, or `--lora-dir` and `--lora-dirs` folders and their subfolders. It needs `adapter_model.safetensors`, `adapter_config.json`, `system_prompts.json` and `generation_config.json`; the files are recognised by their content, not by name. Press the panel's refresh button, and the Writer list gains an entry `Magic Prompt (Ideogram 4): qwen3vl_8b/magic_prompt_lora/adapter_model.safetensors`, named by its path below the LoRA folder. The extension downloads nothing and ships none of the LoRA.
+
+The folder can also be made into one file of 0.84 GB instead of 1.68 GB, with the three JSON files inside it, so that it can be moved alone:
+
+```
+python -m lib_prompt_expansion.magiclora <the magic_prompt_lora folder>
+```
+
+Run it in the extension's folder with Forge's Python. It writes `ideogram4_magic_prompt_lora_fp16.safetensors` into the folder; move it into a LoRA folder. The values are rounded to fp16, which keeps the LoRA's small numbers about eight times closer to the original than bf16 would.
+
+**The text encoder.** Qwen3-VL 8B files in int8 ConvRot (8.9 GB) and scaled fp8 work as they are: they contain the model's output head. Ideogram's own bf16 encoder has none; then the `lm_head.safetensors` of Ideogram's LoRA folder is used, found beside the LoRA or in a text encoder folder. Without it the panel says that the encoder cannot write.
+
+**Do not use it as a `<lora:...>` tag.** Forge's LoRA tab shows the file as a card, but it is not a LoRA for the image model. As a tag Forge finds none of its layers and applies nothing (`LoRA mismatch` in the console), and the extension warns once per job. Choose it under **Writer** instead.
+
+**In the panel.** Choose the Magic Prompt entry under **Writer**. The status line says whether it can run with the loaded checkpoint: only an Ideogram 4 checkpoint, and only text to image. With an img2img picture or an ImageStitch image the job is an edit, and the prompts are used as typed (Ideogram's edit captions need the reference pictures shown to the writer, which is not built yet). The LoRA comes with its own system prompts and sampling (temperature 0.7, top p 0.8, top k 20), so Preset, Expansion prompt, Start with my prompt, Length, Temperature, Top p, Max new tokens and Thinking are greyed out. **Expansion seed** works as before, **Sampling** off gives one fixed caption per request, **Prompts per pass** and **Encode all prompts at once** as below. The image's aspect ratio is part of the request, in lowest terms as Ideogram's pipeline sends it (1000 x 1016 is 125:127); the caption never changes the image size.
+
+**What happens to the caption.** It is checked against the rules of Ideogram's caption format, with the aspect ratio and the element boxes taken out and the keys put in order, as Ideogram's pipeline does. A brief or caption that is not valid JSON, breaks the rules or is cut off at 4,096 tokens is written once more with another seed; if that fails too, the prompt is used as typed. The prose clean-up of the other writers does not apply. Lettering stays in its own script (Cyrillic, CJK) and is not escaped. LoRA tags go back at the end; weights such as `(red:1.3)` are taken out and not put back, since a caption has no place for them. A prompt that already is a JSON caption is used as typed. Inside the caption's strings, what Forge's prompt syntax would misread is changed: an upper-case `AND` becomes `&`, `|` becomes `/`, square brackets become round ones, and anything shaped like `<name:value>` is dropped. Forge's comment remover runs before this extension when the extension is installed under its own folder name (see Install); otherwise `#` colours in a caption would be taken for comments, and they are left out.
+
+**Speed and memory.** Measured on an RTX 5090 with the int8 ConvRot encoder. Magic Prompt writes far more than a prose preset: a brief of up to 860 tokens, then a caption of 340 to 1,700 (about 650 on average), one token at a time. One prompt took 20 to 47 seconds in Forge. The prompts of a job are written side by side, so a pass costs about the time of its longest caption: four prompts took 33 to 63 seconds, ten in one pass 67 seconds, a batch of two 35. Memory: about 5.5 GB above the encoder for four prompts, 7 GB for ten at full length; with less free memory a pass holds fewer prompts. The LoRA's side path costs 13 to 21 % per step over the plain encoder. Validity, on a list of twenty requests (short ones, lettering in three scripts, counts, a named style) at two seeds and five aspect ratios: 40 of 40 captions valid on the fp8 encoder and on int8 without its kernel, 39 of 40 with the kernel (the one miss was stopped by a loop guard that Magic Prompt no longer uses). A later run of twelve requests through the whole path gave 12 valid captions that kept 60 of the requests' 64 key words and every quoted piece of lettering (one split over two lines). The writer adds lettering nobody asked for: signs, labels or titles in 4 of the 8 captions whose request had none, and Ideogram 4 draws them.
+
+**Infotext.** The caption is the prompt saved with the image, with `Prompt expansion: Magic Prompt`, the writer and the LoRA's file in `Expansion writer`, and what you typed in `Expansion source`. Pasting the caption back reproduces the image with the extension off. With sd-dynamic-prompts installed, note that it reads the braces of a pasted caption as its own syntax; switch it off for such a job.
+
+**Licence.** Ideogram's Magic Prompt LoRA and its system prompts are Ideogram's, under the licence Ideogram gives them; the converted file is a copy for your own use under the same terms.
+
 ## Install
 
 Clone into Forge Neo's `extensions` folder and restart the UI:
@@ -166,7 +232,7 @@ Clone into Forge Neo's `extensions` folder and restart the UI:
 git clone https://github.com/aoleg/webui-prompt-expansion
 ```
 
-Keep the folder name `webui-prompt-expansion`. Forge names an extension after its folder, and the rule that runs this extension after Dynamic Prompts and after Forge's comment remover is written for that name.
+Keep the folder name `webui-prompt-expansion`. Forge names an extension after its folder, and the rule that runs this extension after Dynamic Prompts and after Forge's comment remover is written for that name. A link (junction or symlink) to a folder elsewhere does not keep it: Forge follows the link to the real folder, does not find the extension there, and the rule no longer applies.
 
 There are no extra Python packages.
 
@@ -174,7 +240,7 @@ There are no extra Python packages.
 
 Open the **Prompt Expansion** panel in txt2img or img2img, tick **Enable**, and generate as usual.
 
-- **Writer**: what writes the expansion. *This checkpoint's text encoder* is the default; every file of your text encoder folders that can write is listed below it, by model and name (see [A writer of its own](#a-writer-of-its-own)). The panel opens with the writer you chose last time, and the line above the list says whether it can write.
+- **Writer**: what writes the expansion. *This checkpoint's text encoder* is the default; every file of your text encoder folders that can write is listed below it, by model and name (see [A writer of its own](#a-writer-of-its-own)), after a Magic Prompt entry for each copy of Ideogram's Magic Prompt LoRA in your LoRA folders (see [Ideogram 4: Magic Prompt](#ideogram-4-magic-prompt)). The panel opens with the writer you chose last time, and the line above the list says whether it can write.
 - **Preset**: a ready-made instruction for the encoder. Choosing one fills the box below. The panel opens with the preset you chose last time.
 - **Expansion prompt**: the instruction itself. Edit it freely; what is in the box is what is sent. Your own prompt follows it as the request. `{words}` is replaced by the length. An edit lasts until the page is loaded again: the text is not saved, and the panel then shows the preset's own text. To keep an edited instruction, save it as a preset of your own (see Presets below).
 - **Start with my prompt**: the expansion begins with your prompt, word for word, and continues it. Each preset sets this; it is off for the presets that rewrite or translate.

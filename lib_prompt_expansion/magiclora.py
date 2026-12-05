@@ -324,6 +324,53 @@ def files(paths) -> tuple[list[MagicFile], list[MagicFile]]:
     return sorted(usable, key=order), sorted(refused, key=order)
 
 
+def lora_folders() -> list[str]:
+    """Forge's LoRA folders: `--lora-dir` (models/Lora by default) and every `--lora-dirs`."""
+    try:
+        from modules import shared
+
+        options = shared.cmd_opts
+        folders = [getattr(options, "lora_dir", None), *(getattr(options, "lora_dirs", None) or [])]
+    except Exception:  # noqa: BLE001 - outside Forge there is nothing to look at
+        return []
+    return [str(folder) for folder in folders if folder]
+
+
+def folder_files(folders) -> list[str]:
+    """The .safetensors files in these folders and their subfolders."""
+    found = []
+    for folder in folders:
+        for root, dirs, names in os.walk(folder, followlinks=True):
+            dirs.sort()
+            found += [os.path.join(root, name) for name in sorted(names) if name.lower().endswith((".safetensors", ".sft"))]
+    return found
+
+
+MAGIC_CHOICE = "Magic Prompt (Ideogram 4): "  # the beginning of every Magic Prompt entry in the writer list
+
+
+def offered(folders=None) -> tuple[dict, list]:
+    """({name in the writer list: MagicFile} of the usable Magic Prompt LoRAs in Forge's LoRA folders, the ones that
+    cannot be used). An entry is named by the file's path below its LoRA folder, so two of Ideogram's folders, both
+    with an adapter_model.safetensors, stay apart. Headers only, each file's once."""
+    folders = [folder for folder in (lora_folders() if folders is None else folders) if folder and os.path.isdir(folder)]
+    paths = folder_files(folders)
+    usable, refused = files(paths)
+    roots = sorted((os.path.abspath(folder) for folder in folders), key=len, reverse=True)
+    listed = []
+    for found in usable:
+        where = os.path.abspath(found.path)
+        root = next((root for root in roots if os.path.normcase(where).startswith(os.path.normcase(root) + os.sep)), None)
+        listed.append((os.path.relpath(where, root).replace(os.sep, "/") if root else found.name, found))
+    choices: dict[str, MagicFile] = {}
+    for shown, found in sorted(listed, key=lambda item: item[0].lower()):  # stable: an equal name keeps its folder's order
+        name, number = MAGIC_CHOICE + shown, 2
+        while name in choices:
+            name, number = f"{MAGIC_CHOICE}{shown} ({number})", number + 1
+        choices[name] = found
+    return choices, refused
+
+
 def beside_heads(path: str, vocab: int = 151936, hidden: int = 4096) -> list[str]:
     """The files beside the adapter that hold an output head of Qwen3-VL 8B's size (Ideogram ships the model's own
     head as lm_head.safetensors, for its own encoder file, which has none)."""

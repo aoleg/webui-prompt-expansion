@@ -6,6 +6,7 @@ import os
 import gradio as gr
 from lib_prompt_expansion import encode_once
 from lib_prompt_expansion import fetch as head_fetch
+from lib_prompt_expansion import magic as magic_prompt
 from lib_prompt_expansion import presets as preset_files
 from lib_prompt_expansion import substitute
 from lib_prompt_expansion.adapters import status
@@ -35,6 +36,7 @@ LAST_PRESET = "prompt_expansion_last_preset"
 # a model of its own (recognised by its tensors). The choice is kept like the preset, by the name it has in the list.
 LAST_WRITER = "prompt_expansion_last_writer"
 OWN_ENCODER = "This checkpoint's text encoder"
+MAGIC_CHOICE = "Magic Prompt (Ideogram 4): "  # magiclora.MAGIC_CHOICE: an entry of Ideogram's Magic Prompt LoRA
 
 
 # Settings > Prompt Expansion: what becomes of a writer model of its own when a job's prompts are written. Left
@@ -108,6 +110,26 @@ def writer_files() -> tuple[dict, list]:
         return {}, []
 
 
+def magic_files() -> tuple[dict, list]:
+    """({name in the list: MagicFile} of Ideogram's Magic Prompt LoRAs in Forge's LoRA folders, the ones that cannot
+    be used). Reads file headers only, each file once."""
+    try:
+        from lib_prompt_expansion import magiclora
+
+        return magiclora.offered()
+    except Exception:  # noqa: BLE001 - a list is not worth an error in the panel
+        return {}, []
+
+
+def writer_names() -> list:
+    """The writer list: the checkpoint's text encoder, Magic Prompt with each LoRA found, then the writer files."""
+    return [OWN_ENCODER, *magic_files()[0], *writer_files()[0]]
+
+
+def is_magic(name) -> bool:
+    return bool(name) and str(name).startswith(MAGIC_CHOICE)
+
+
 def remembered_writer(names: list) -> str:
     """The writer to open with: the one chosen last time if it is still offered, else the checkpoint's text encoder."""
     last = getattr(shared.opts, LAST_WRITER, "")
@@ -119,14 +141,22 @@ def status_line(writer=None) -> str:
     from modules import sd_models
 
     files, refused = writer_files()
+    magic, magic_refused = magic_files()
     passed_over = "".join(f" *Not offered as a writer: {found.name}, {found.brief}.*" for found in refused)
-    path = files.get(remembered_writer(list(files)) if writer is None else writer)
+    passed_over += "".join(f" *Not offered for Magic Prompt: {found.name}, {found.brief}.*" for found in magic_refused)
+    chosen = remembered_writer([*magic, *files]) if writer is None else writer
+    model = sd_models.model_data.sd_model
+    if chosen in magic:
+        return magic_prompt.status(model, magic[chosen])[1] + passed_over
+    if is_magic(chosen):
+        return f"{chosen[len(MAGIC_CHOICE):]} is not in the LoRA folders any more; press refresh." + passed_over
+    path = files.get(chosen)
     if path is not None:
         return status(None, path)[1] + passed_over
-    model = sd_models.model_data.sd_model
     if model is None or type(model).__name__ == "FakeInitialModel":
         return "No checkpoint is loaded yet. The text encoder is checked when you generate." + passed_over
-    return status(model)[1] + pruna_hint() + passed_over
+    hint = magic_prompt.HINT if getattr(model, "is_ideogram4", False) and not magic else ""
+    return status(model)[1] + pruna_hint() + hint + passed_over
 
 
 STOCK_ENCODER_INFO = (
@@ -179,7 +209,8 @@ class PromptExpansionScript(scripts.Script):
             chosen = remembered_preset(names)
             return bool(chosen.begin) if chosen else True
 
-        writers = [OWN_ENCODER, *writer_files()[0]]
+        writers = writer_names()
+        magic_at_start = is_magic(remembered_writer(writers))
 
         # No gr.Group in here: sd-webui-tabs-extension hides a panel that contains one.
         with InputAccordion(False, label=TITLE, elem_id=self.elem_id("enable")) as enabled:
@@ -187,13 +218,13 @@ class PromptExpansionScript(scripts.Script):
             state_text = gr.Markdown(value=status_line, elem_id=self.elem_id("status"))
             writer = gr.Dropdown(
                 label="Writer",
-                info="What writes the expansion: the text encoder of the loaded checkpoint, or any file of the text encoder folders that can write (Qwen3, Qwen3-VL, Qwen3.5, Molmo2), loaded as a model of its own; that works with every checkpoint",
+                info="What writes the expansion: the text encoder of the loaded checkpoint; with an Ideogram 4 checkpoint, Magic Prompt (Ideogram's LoRA from a LoRA folder, writing Ideogram 4's JSON caption); or any file of the text encoder folders that can write (Qwen3, Qwen3-VL, Qwen3.5, Molmo2), loaded as a model of its own; that works with every checkpoint",
                 choices=writers,
                 value=lambda: remembered_writer(writers),
                 elem_id=self.elem_id("writer"),
             )
             with gr.Row():
-                preset = gr.Dropdown(label="Preset", choices=names, value=opening_name, elem_id=self.elem_id("preset"), scale=8)
+                preset = gr.Dropdown(label="Preset", choices=names, value=opening_name, elem_id=self.elem_id("preset"), scale=8, interactive=not magic_at_start)
                 refresh = ToolButton(value=refresh_symbol, elem_id=self.elem_id("refresh"), tooltip="Reload the preset files, check the loaded checkpoint, and let a failed download be tried again")
             instruction = gr.Textbox(
                 label="Expansion prompt",
@@ -201,29 +232,31 @@ class PromptExpansionScript(scripts.Script):
                 lines=6,
                 value=opening_text,
                 elem_id=self.elem_id("instruction"),
+                interactive=not magic_at_start,
             )
             begin = gr.Checkbox(
                 label="Start with my prompt",
                 info="The expansion begins with your prompt, word for word, and continues it. Each preset sets this; off for presets that rewrite or translate.",
                 value=opening_begin,
                 elem_id=self.elem_id("begin"),
+                interactive=not magic_at_start,
             )
             for component in (writer, preset, instruction, begin):
                 component.do_not_save_to_config = True
             with gr.Row():
-                words = gr.Slider(label="Length (words)", info="0 = the preset's own length", minimum=0, maximum=400, step=10, value=0, elem_id=self.elem_id("words"), scale=6)
+                words = gr.Slider(label="Length (words)", info="0 = the preset's own length", minimum=0, maximum=400, step=10, value=0, elem_id=self.elem_id("words"), scale=6, interactive=not magic_at_start)
                 seed = gr.Number(label="Expansion seed", info="-1 = random; else the first prompt's seed, +1 for each next one", value=-1, precision=0, elem_id=self.elem_id("seed"), scale=4)
                 random = ToolButton(value=random_symbol, elem_id=self.elem_id("random_seed"), tooltip="Random expansion seed")
                 reuse = ToolButton(value=reuse_symbol, elem_id=self.elem_id("reuse_seed"), tooltip="Reuse the start seed of the last job")
             with gr.Accordion("Advanced", open=False, elem_id=self.elem_id("advanced")):
                 with gr.Row():
                     do_sample = gr.Checkbox(label="Sampling", info="Off: always the most likely word, one text for equal prompts", value=True, elem_id=self.elem_id("sampling"))
-                    temperature = gr.Slider(label="Temperature", minimum=0.1, maximum=1.5, step=0.05, value=0.6, elem_id=self.elem_id("temperature"))
-                    top_p = gr.Slider(label="Top p", minimum=0.1, maximum=1.0, step=0.05, value=0.8, elem_id=self.elem_id("top_p"))
+                    temperature = gr.Slider(label="Temperature", minimum=0.1, maximum=1.5, step=0.05, value=0.6, elem_id=self.elem_id("temperature"), interactive=not magic_at_start)
+                    top_p = gr.Slider(label="Top p", minimum=0.1, maximum=1.0, step=0.05, value=0.8, elem_id=self.elem_id("top_p"), interactive=not magic_at_start)
                 with gr.Row():
-                    max_tokens = gr.Slider(label="Max new tokens", info="Upper limit for one text", minimum=64, maximum=2048, step=32, value=512, elem_id=self.elem_id("max_tokens"))
+                    max_tokens = gr.Slider(label="Max new tokens", info="Upper limit for one text", minimum=64, maximum=2048, step=32, value=512, elem_id=self.elem_id("max_tokens"), interactive=not magic_at_start)
                     rows = gr.Slider(label="Prompts per pass", info="How many prompts are written side by side", minimum=1, maximum=32, step=1, value=10, elem_id=self.elem_id("rows"))
-                    thinking = gr.Checkbox(label="Thinking", info="Reason before writing (Qwen3-4B, and Qwen3-8B with its own output head; the other encoders ignore it). Much slower; set Max new tokens to 1500 or more", value=False, elem_id=self.elem_id("thinking"))
+                    thinking = gr.Checkbox(label="Thinking", info="Reason before writing (Qwen3-4B, and Qwen3-8B with its own output head; the other encoders ignore it). Much slower; set Max new tokens to 1500 or more", value=False, elem_id=self.elem_id("thinking"), interactive=not magic_at_start)
                 encode_all = gr.Checkbox(
                     label="Encode all prompts at once",
                     info="With a batch count above one: the text encoder is loaded once for the job, not once for every image. Stands down for weights, input images and hires fix.",
@@ -264,26 +297,49 @@ class PromptExpansionScript(scripts.Script):
             remember_preset(found.name)
             return found.text, bool(found.begin)
 
+        # what Magic Prompt does not use is greyed while it is the writer, so nobody edits an instruction that is not sent
+        unused = [preset, instruction, begin, words, temperature, top_p, max_tokens, thinking]
+
+        def panel(name):
+            return [status_line(name), *(gr.update(interactive=not is_magic(name)) for _ in unused)]
+
         def reload(current, writing):
             head_fetch.forget_failures()  # a download that failed is tried again by the next job
             fresh = [item.name for item in preset_files.load()]
-            offered = [OWN_ENCODER, *writer_files()[0]]
+            offered = writer_names()
             writing = writing if writing in offered else OWN_ENCODER
-            return gr.update(choices=fresh, value=current if current in fresh else (fresh[0] if fresh else None)), gr.update(choices=offered, value=writing), status_line(writing)
+            return [gr.update(choices=fresh, value=current if current in fresh else (fresh[0] if fresh else None)), gr.update(choices=offered, value=writing), *panel(writing)]
 
         def pick_writer(name):
             remember(LAST_WRITER, name)
-            return status_line(name)
+            return panel(name)
 
         preset.change(fn=pick, inputs=[preset], outputs=[instruction, begin], show_progress=False)
-        writer.change(fn=pick_writer, inputs=[writer], outputs=[state_text], show_progress=False)
-        refresh.click(fn=reload, inputs=[preset, writer], outputs=[preset, writer, state_text], show_progress=False)
-        enabled.change(fn=status_line, inputs=[writer], outputs=[state_text], show_progress=False)
+        writer.change(fn=pick_writer, inputs=[writer], outputs=[state_text, *unused], show_progress=False)
+        refresh.click(fn=reload, inputs=[preset, writer], outputs=[preset, writer, state_text, *unused], show_progress=False)
+        # opening the panel: the line and the greyed controls follow the writer shown, whatever the page started with
+        enabled.change(fn=panel, inputs=[writer], outputs=[state_text, *unused], show_progress=False)
         random.click(fn=lambda: -1, inputs=[], outputs=[seed], show_progress=False)
         reuse.click(fn=lambda: -1 if substitute.last_start_seed is None else substitute.last_start_seed, inputs=[], outputs=[seed], show_progress=False)
 
         # the writer comes last: a call through the API that does not know it gets the checkpoint's text encoder
         return [enabled, preset, instruction, words, seed, do_sample, temperature, top_p, max_tokens, rows, thinking, begin, encode_all, writer]
+
+    @staticmethod
+    def warn_tags(p):
+        """A Magic Prompt LoRA used as a <lora:...> tag: it is not a LoRA for the image model. Its PEFT names match no
+        key Forge knows, so Forge only reports a mismatch; a file with other names might be applied to the text
+        encoder for the whole job. Either way it is not what the file is for."""
+        prompts = list(getattr(p, "all_prompts", None) or [])
+        if not any("<lora:" in (prompt or "").lower() for prompt in prompts):
+            return
+        try:
+            usable, refused = magic_files()
+            names = magic_prompt.tagged(prompts, [*usable.values(), *refused])
+        except Exception:  # noqa: BLE001 - a warning is not worth an error
+            return
+        for name in names:
+            print(f"[{TITLE}] <lora:{name}> is Ideogram's Magic Prompt LoRA, not a LoRA for the image model; as a tag Forge either ignores it or applies it to the text encoder for the whole job. Remove the tag and choose it as the Writer instead.")
 
     def scripts_after_me(self, p) -> set[str]:
         """Names ("Class@file.py") of the scripts whose process step runs after this one."""
@@ -297,12 +353,19 @@ class PromptExpansionScript(scripts.Script):
     def process(self, p, enabled=False, preset=None, instruction="", words=0, seed=-1, do_sample=True, temperature=0.6, top_p=0.8, max_tokens=512, rows=10, thinking=False, begin=False, encode_all=True, writer=None, *_):
         if not enabled:
             return
+        self.warn_tags(p)
         instruction = (instruction or "").strip()
-        if not instruction:
+        writer_file, magic_lora = "", ""
+        if is_magic(writer):
+            found = magic_files()[0].get(writer)
+            if found is None:
+                print(f"[{TITLE}] {writer[len(MAGIC_CHOICE):]} is not in the LoRA folders any more; the prompts are used as typed. Choose another writer in the panel.")
+                return
+            magic_lora = found.path
+        elif not instruction:
             print(f"[{TITLE}] The expansion prompt is empty; the prompts are used as typed.")
             return
-        writer_file = ""
-        if writer and writer != OWN_ENCODER:
+        elif writer and writer != OWN_ENCODER:
             writer_file = writer_files()[0].get(writer)
             if not writer_file:
                 print(f"[{TITLE}] The writer \"{writer}\" is not in the text encoder folders any more; the prompts are used as typed. Choose another writer in the panel.")
@@ -311,9 +374,9 @@ class PromptExpansionScript(scripts.Script):
         presets = preset_files.load()
         chosen = preset_files.find(presets, preset)
         settings = substitute.Settings(
-            instruction=instruction,
-            preset_name=preset_files.name_of(presets, instruction),
-            words=preset_files.effective_words(instruction, int(words or 0), chosen.words if chosen else 0),
+            instruction="" if magic_lora else instruction,
+            preset_name=magic_prompt.MODE if magic_lora else preset_files.name_of(presets, instruction),
+            words=0 if magic_lora else preset_files.effective_words(instruction, int(words or 0), chosen.words if chosen else 0),
             seed=-1 if seed is None else int(seed),
             sampling=SamplingOptions(do_sample=bool(do_sample), temperature=float(temperature), top_p=float(top_p)),
             max_new_tokens=int(max_tokens),
@@ -324,6 +387,7 @@ class PromptExpansionScript(scripts.Script):
             int8_kernel=bool(getattr(shared.opts, "prompt_expansion_int8_kernel", True)),
             writer_file=writer_file,
             after_writing=AFTER_WRITING_CHOICES.get(getattr(shared.opts, AFTER_WRITING, ""), "keep"),
+            magic_lora=magic_lora,
         )
 
         later = self.scripts_after_me(p)

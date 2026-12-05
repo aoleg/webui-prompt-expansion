@@ -14,6 +14,7 @@ edit request on a checkpoint with reference inputs, which needs the edit form of
 prompts are then used as typed.
 """
 
+import os
 import re
 from typing import Optional
 
@@ -21,7 +22,7 @@ from . import jsoncaption, magiclora
 from . import weights as prompt_weights
 from .adapters import find_adapter, release_file_adapter
 from .generator import UnsupportedEncoder
-from .headfile import library_files, loaded_files
+from .headfile import find_head_file, library_files, loaded_files
 from .writer import WriteOptions
 
 MODE = "Magic Prompt"
@@ -58,14 +59,77 @@ def edit_request(p) -> Optional[str]:
     return None
 
 
-def adapter_for(p, lora_path: str):
-    """The checkpoint's own text encoder, with the model's own head found beside the LoRA when its file has none."""
-    release_file_adapter()  # Magic Prompt never writes with a model file of its own
-    library = list(library_files()) + magiclora.beside_heads(lora_path)
-    adapter = find_adapter(getattr(p, "sd_model", None), head_files=loaded_files(), library=library)
+NOT_IDEOGRAM = "Magic Prompt writes Ideogram 4's captions; the loaded checkpoint is not Ideogram 4"
+NO_HEAD = "Qwen3-VL 8B needs its output head, and its file has none; put the lm_head.safetensors of Ideogram's LoRA folder beside the LoRA or into a text encoder folder"
+
+
+def find(sd_model, lora_path: str, loaded=None, library=None):
+    """The checkpoint's own text encoder, with the model's own head found beside the LoRA when its file has none.
+    Changes nothing (the panel asks it too). Raises UnsupportedEncoder with the reason."""
+    loaded = list(loaded_files() if loaded is None else loaded)
+    library = list(library_files() if library is None else library) + magiclora.beside_heads(lora_path)
+    adapter = find_adapter(sd_model, head_files=loaded, library=library)
     if adapter.label != "Qwen3-VL 8B":
         raise UnsupportedEncoder(f"Magic Prompt needs Ideogram 4's Qwen3-VL 8B text encoder; this checkpoint's is {adapter.label}")
+    if getattr(adapter, "head_file", None) is None and getattr(adapter, "tied", True) is False and loaded:
+        # Forge builds a head of zeros for an encoder file saved without one; with no file of the model's own head
+        # found, the encoder could only write nonsense
+        config = getattr(getattr(adapter.transformer, "model", None), "config", None)
+        size = (getattr(config, "vocab_size", 151936), getattr(config, "hidden_size", 4096))
+        if find_head_file(loaded, *size) is None:
+            raise UnsupportedEncoder(NO_HEAD)
     return adapter
+
+
+def adapter_for(p, lora_path: str):
+    """find() for a job: a writer file of its own is let go first (Magic Prompt never writes with one)."""
+    release_file_adapter()
+    return find(getattr(p, "sd_model", None), lora_path)
+
+
+def status(sd_model, found, loaded=None, library=None) -> tuple[bool, str]:
+    """For the panel: whether Magic Prompt can run with this LoRA (a magiclora.MagicFile) and the loaded checkpoint,
+    and one line saying so. Loads nothing."""
+    if found.problem:
+        return False, f"Not offered: {found.refusal()}."
+    if sd_model is None or type(sd_model).__name__ == "FakeInitialModel":
+        return False, "No checkpoint is loaded yet. Magic Prompt runs with an Ideogram 4 checkpoint; that is checked when you generate."
+    if not getattr(sd_model, "is_ideogram4", False):
+        return False, f"Not available: {NOT_IDEOGRAM}."
+    try:
+        adapter = find(sd_model, found.path, loaded, library)
+    except UnsupportedEncoder as reason:
+        return False, f"Not available for this checkpoint: {reason}."
+    head = getattr(adapter, "head_file", None)
+    head = f" Output head from {os.path.basename(head)}." if head and os.path.dirname(os.path.abspath(head)) == os.path.dirname(os.path.abspath(found.path)) else ""
+    sampling = "" if found.sampling_from else f" (no {magiclora.GENERATION_CONFIG} found: the trained values)"
+    return True, (
+        f"Writer: {adapter.label}, this checkpoint's text encoder, with {magiclora.LABEL} ({found.name}).{head} "
+        "It writes the JSON caption Ideogram 4 reads, in two steps, for text to image (with an img2img or ImageStitch picture that makes an edit, the prompts are used as typed). "
+        f"The LoRA's own sampling is used{sampling}; the preset, the expansion prompt, Start with my prompt, Length, Temperature, Top p, Max new tokens and Thinking do not apply."
+    )
+
+
+HINT = (
+    " Ideogram 4 has a Magic Prompt LoRA of its own: put Ideogram's magic_prompt_lora folder (or the converted single file) into a LoRA folder, "
+    "for example models/Lora/qwen3vl_8b/, and press refresh; it then appears in the Writer list."
+)
+
+
+_TAG = re.compile(r"<lora:([^:>]+)", re.IGNORECASE)
+
+
+def tagged(prompts, found_files) -> list[str]:
+    """The names of the Magic Prompt LoRAs that a prompt of the job uses as a <lora:...> tag, which is not what they
+    are for. Forge names a LoRA by its file name without the extension."""
+    stems = {os.path.splitext(found.name)[0].lower(): os.path.splitext(found.name)[0] for found in found_files}
+    used = []
+    for prompt in prompts:
+        for name in _TAG.findall(prompt or ""):
+            stem = stems.get(name.strip().lower())
+            if stem and stem not in used:
+                used.append(stem)
+    return used
 
 
 def rows_for(adapter, longest: int, wanted: int) -> int:

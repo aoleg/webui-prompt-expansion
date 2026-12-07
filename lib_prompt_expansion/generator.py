@@ -33,6 +33,7 @@ class Generation:
     tokens: list[int] = field(default_factory=list)
     finish: str = "stop"  # stop | length | interrupted | loop
     replayed: bool = False  # written from the recorded step (replay.py), not by the decoder token by token
+    marked: frozenset = frozenset()  # with variety: the tokens of this text that steer its siblings (variety.py)
 
 
 # (cycle length, repeats) that count as a runaway loop. A small model can lock onto one token or a short
@@ -243,6 +244,7 @@ def generate_batch(
     on_token: Optional[Callable[[int], None]] = None,
     min_new_tokens: int = 0,
     replay: bool = True,
+    variety=None,
 ) -> list[Generation]:
     """Continue every prompt, all in one pass. Row i is sampled with seeds[i].
 
@@ -254,6 +256,8 @@ def generate_batch(
 
     replay: after the request, record one step and replay it for every further token (see replay.py). Where that
     is not possible the decoder writes token by token, as it does with replay off.
+
+    variety: a variety.PassVariety, to steer the rows away from what their siblings wrote (sampling.BatchSampler).
     """
     rows = len(prompts)
     if len(seeds) != rows:
@@ -269,7 +273,7 @@ def generate_batch(
     width = max(len(prompt) for prompt in prompts)
     pads = [width - len(prompt) for prompt in prompts]
     decoder = open_decoder(transformer, capacity=width + max_new_tokens, dtype=dtype, rows=rows, pads=pads)
-    sampler = BatchSampler(sampling, seeds, getattr(head, "vocab_size", None) or decoder.config.vocab_size, decoder.device)
+    sampler = BatchSampler(sampling, seeds, getattr(head, "vocab_size", None) or decoder.config.vocab_size, decoder.device, variety=variety, prompts=[list(prompt) for prompt in prompts])
     stops = set(stop_ids)
     active = [True] * rows
 
@@ -311,8 +315,10 @@ def generate_batch(
                 break
             sampler.record(feed, active)
             logits = stepper.feed(feed)
-        for result in results:
+        for row, result in enumerate(results):
             result.replayed = stepper.replayed
+            if sampler.variety is not None:
+                result.marked = frozenset(sampler.marked[row])
     stepper.release()
     return results
 

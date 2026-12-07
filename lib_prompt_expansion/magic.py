@@ -5,7 +5,9 @@ image model reads. Two calls per prompt, as in Ideogram's pipeline:
    description of the picture;
 2. the caption: that description and the ratio in, the full caption out (jsoncaption.py takes it apart and checks it).
 
-Both calls use the system prompts and the sampling that came with the LoRA. A request whose brief or caption fails
+Both calls use the system prompts and the sampling that came with the LoRA. Min p sampling and Variety, when chosen,
+apply to the first call only: the brief is where the picture's choices are made, and the caption, told to translate
+the brief and not to elaborate, carries them through with its trained sampling. A request whose brief or caption fails
 (not JSON, cut off at the token limit, against the caption format) is tried once more with another seed; if that
 fails too the prompt is used as typed, never the brief in its place.
 
@@ -16,6 +18,7 @@ prompts are then used as typed.
 
 import os
 import re
+from dataclasses import replace
 from typing import Optional
 
 from . import jsoncaption, magiclora
@@ -23,6 +26,7 @@ from . import weights as prompt_weights
 from .adapters import find_adapter, release_file_adapter
 from .generator import UnsupportedEncoder
 from .headfile import find_head_file, library_files, loaded_files
+from .sampling import describe
 from .writer import WriteOptions
 
 MODE = "Magic Prompt"
@@ -106,7 +110,8 @@ def status(sd_model, found, loaded=None, library=None) -> tuple[bool, str]:
     return True, (
         f"Writer: {adapter.label}, this checkpoint's text encoder, with {magiclora.LABEL} ({found.name}).{head} "
         "It writes the JSON caption Ideogram 4 reads, in two steps, for text to image (with an img2img or ImageStitch picture that makes an edit, the prompts are used as typed). "
-        f"The LoRA's own sampling is used{sampling}; the preset, the expansion prompt, Start with my prompt, Length, Temperature, Top p, Max new tokens and Thinking do not apply."
+        f"The LoRA's own sampling is used{sampling}; with Min p chosen under Advanced, the first step uses Min p and the Temperature beside it. Variety applies to the first step. "
+        "The preset, the expansion prompt, Start with my prompt, Length, Top p, Max new tokens and Thinking do not apply."
     )
 
 
@@ -175,7 +180,10 @@ def expand(p, settings, state, adapter, comments_follow, writer_factory, report,
 
     sampled = bool(settings.sampling.do_sample)
     sampling = lora.sampling_options(do_sample=sampled)
+    brief_sampling = brief_options(sampling, settings.sampling)
     options = WriteOptions(max_new_tokens=MAX_NEW_TOKENS, sampling=sampling)
+    brief_write = WriteOptions(max_new_tokens=MAX_NEW_TOKENS, sampling=brief_sampling)
+    strength = max(0.0, float(getattr(settings, "variety", 0.0) or 0.0))
     import secrets
 
     from . import substitute
@@ -207,9 +215,10 @@ def expand(p, settings, state, adapter, comments_follow, writer_factory, report,
         report.notes.append("a prompt that already is a JSON caption is used as typed")
 
     seeds = [start_seed + index for index in range(len(originals))]
+    steer = substitute.steering(requests, seeds, sampled, strength, settings.rows_per_pass)
     keys: list[Optional[tuple]] = [
-        (MODE, stamp, id(adapter.transformer), brief_system, caption_system, ratio, request, sampling.key(), seed if sampled else None, MAX_NEW_TOKENS, comments_follow) if request else None
-        for request, seed in zip(requests, seeds)
+        (MODE, stamp, id(adapter.transformer), brief_system, caption_system, ratio, request, brief_sampling.key(), sampling.key(), seed if sampled else None, MAX_NEW_TOKENS, comments_follow, steered) if request else None
+        for request, seed, steered in zip(requests, seeds, steer)
     ]
     answers: dict[tuple, Optional[str]] = {}
     todo: list[int] = []
@@ -224,9 +233,11 @@ def expand(p, settings, state, adapter, comments_follow, writer_factory, report,
             answers[key] = None
             todo.append(index)
     report.reused += sum(1 for key in keys if key is not None) - len(answers)
+    if strength > 0.0 and todo:
+        report.reused -= substitute.whole_groups(todo, keys, requests, answers)
 
     if todo:
-        _write(settings, state, adapter, lora, writer_factory, report, options, ratio, brief_system, caption_system, requests, seeds, keys, todo, answers, remember, comments_follow)
+        _write(settings, state, adapter, lora, writer_factory, report, (brief_write, options, strength), ratio, brief_system, caption_system, requests, seeds, keys, todo, answers, remember, comments_follow)
 
     expanded, used_seeds, sources = [], [], []
     for original, key, seed, tags in zip(originals, keys, seeds, tags_of):
@@ -256,21 +267,34 @@ def expand(p, settings, state, adapter, comments_follow, writer_factory, report,
     extra["Expansion writer"] = PerImage(expanded, [wrote if source is not None else None for source in sources])
     if sampled:
         extra["Expansion seed"] = PerImage(expanded, used_seeds)
+    substitute.note_settings(extra, expanded, sources, strength, describe(brief_sampling))
     extra["Expansion source"] = PerImage(expanded, sources)
 
 
-def _write(settings, state, adapter, lora, writer_factory, report, options, ratio, brief_system, caption_system, requests, seeds, keys, todo, answers, remember, comments_follow):
+def brief_options(trained, chosen):
+    """The first call's sampling: the LoRA's own, or with Min p chosen in the panel, temperature and min p from there
+    with top k and top p off."""
+    if chosen.min_p <= 0.0:
+        return trained
+    return replace(trained, temperature=float(chosen.temperature), top_k=0, top_p=1.0, min_p=float(chosen.min_p))
+
+
+def _write(settings, state, adapter, lora, writer_factory, report, stages, ratio, brief_system, caption_system, requests, seeds, keys, todo, answers, remember, comments_follow):
     import time
 
     def should_stop() -> bool:
         return bool(state is not None and (getattr(state, "interrupted", False) or getattr(state, "skipped", False) or getattr(state, "stopping_generation", False)))
 
+    from .variety import Siblings
+
+    brief_write, options, strength = stages
+    siblings = Siblings(strength) if strength > 0.0 else None  # the briefs of a request, first and second tries alike
     speed = {name: False for name in ("replay", "int8_kernel") if not getattr(settings, name, True)}
     interrupted = False
     tokens = 0
     problems: dict[int, str] = {}  # row -> why its last try failed
 
-    def run(session, stage, system, users, row_seeds):
+    def run(session, stage, system, users, row_seeds, options, steer):
         """One call for these rows (in passes), returning the results; counts tokens."""
         nonlocal interrupted, tokens
 
@@ -280,7 +304,7 @@ def _write(settings, state, adapter, lora, writer_factory, report, options, rati
 
         longest = max(len(adapter.encode(adapter.prompt(system, user))) for user in users)
         rows = rows_for(adapter, longest, max(1, int(settings.rows_per_pass)))
-        results = session.write_many(system, users, options, row_seeds, rows_per_pass=rows, should_stop=should_stop, on_progress=progress, stop_on_loop=False, **speed)
+        results = session.write_many(system, users, options, row_seeds, rows_per_pass=rows, should_stop=should_stop, on_progress=progress, stop_on_loop=False, **speed, **steer)
         tokens += sum(int(getattr(result, "tokens", 0) or 0) for result in results)
         if any(result.finish == "interrupted" for result in results):
             interrupted = True
@@ -289,7 +313,8 @@ def _write(settings, state, adapter, lora, writer_factory, report, options, rati
     def attempt(session, rows: list[int], extra_seed: int) -> dict[int, Optional[str]]:
         """Both calls for these rows; the caption of each row that came through, else None."""
         out = {row: None for row in rows}
-        briefs = run(session, "briefs" if not extra_seed else "briefs, second try", brief_system, [jsoncaption.user_turn(ratio, requests[row]) for row in rows], [seeds[row] + extra_seed for row in rows])
+        steer = {"variety": siblings, "groups": [requests[row] for row in rows]} if siblings is not None else {}
+        briefs = run(session, "briefs" if not extra_seed else "briefs, second try", brief_system, [jsoncaption.user_turn(ratio, requests[row]) for row in rows], [seeds[row] + extra_seed for row in rows], brief_write, steer)
         if interrupted:
             return out
         described = {}
@@ -302,7 +327,7 @@ def _write(settings, state, adapter, lora, writer_factory, report, options, rati
         if not described:
             return out
         order = list(described)
-        captions = run(session, "captions" if not extra_seed else "captions, second try", caption_system, [jsoncaption.user_turn(ratio, described[row]) for row in order], [seeds[row] + extra_seed for row in order])
+        captions = run(session, "captions" if not extra_seed else "captions, second try", caption_system, [jsoncaption.user_turn(ratio, described[row]) for row in order], [seeds[row] + extra_seed for row in order], options, {})
         if interrupted:
             return out
         for row, result in zip(order, captions):

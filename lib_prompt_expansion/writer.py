@@ -104,6 +104,8 @@ class Writer:
         replay: bool = True,
         int8_kernel: bool = True,
         stop_on_loop: bool = True,
+        variety=None,
+        groups: Optional[list] = None,
     ) -> list[Written]:
         """One answer per request, in passes of at most `rows_per_pass` requests. Request i is sampled with seeds[i].
 
@@ -118,6 +120,11 @@ class Writer:
         stop_on_loop: end a row that repeats a short stretch over and over (generator.LOOP_RULES). Off for JSON
         answers, whose lists repeat their shape legitimately; the token limit ends those instead.
 
+        variety: a variety.Siblings, to steer each request away from what the requests of its group wrote before it
+        (in earlier passes, earlier calls with the same Siblings, and earlier rows of its own pass); groups: one
+        group per request (requests of the same prompt share one); a group that is the request's text (as substitute
+        and magic give it) also keeps that text's digits from being steered. Every text written here is added to it.
+
         on_progress(pass number, passes, tokens written in this pass) is called after every token step.
         After an interrupt the requests of later passes come back empty with finish "interrupted".
         """
@@ -130,6 +137,9 @@ class Writer:
             raise ValueError("one instruction, or one per request, is needed")
         thinking = options.thinking and adapter.can_think
         rows_per_pass = max(1, int(rows_per_pass))
+        steering = variety is not None and variety.strength > 0.0
+        if steering and (groups is None or len(groups) != len(users)):
+            raise ValueError("variety needs one group per request")
         if self._kernel is None:
             stack = getattr(adapter.transformer, "model", None)
             wanted = int8_kernel and getattr(stack, "layers", None) is not None
@@ -149,6 +159,13 @@ class Writer:
                 continue
             begun = ["" if thinking or starts is None else plain(starts[row]) for row in rows]
             prompts = [adapter.encode(adapter.prompt(systems[row], users[row], thinking) + start) for row, start in zip(rows, begun)]
+            steer = {}
+            if steering:
+                from . import variety as siblings
+
+                table = siblings.table_for(adapter.tokenizer, self.head.vocab_size)
+                kept = [siblings.request_digits(adapter.encode, groups[row], table) for row in rows]
+                steer["variety"] = siblings.PassVariety(variety.strength, table, [groups[row] for row in rows], [variety.before(groups[row]) for row in rows], kept)
             started = time.perf_counter()
             results = generate_batch(
                 adapter.transformer,
@@ -164,8 +181,13 @@ class Writer:
                 min_new_tokens=BEGUN_MINIMUM if any(begun) else 0,
                 replay=replay,
                 stop_on_loop=stop_on_loop,
+                **steer,
             )
             seconds = time.perf_counter() - started
+            if steering:
+                for row, result in zip(rows, results):
+                    if result.finish != "interrupted":
+                        variety.add(groups[row], result.marked)
             for result, start in zip(results, begun):
                 raw = start + adapter.decode(result.tokens)
                 written.append(Written(split_reasoning(raw, thinking), raw, result.finish, len(result.tokens), seconds, result.replayed))

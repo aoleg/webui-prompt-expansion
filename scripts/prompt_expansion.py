@@ -38,6 +38,11 @@ LAST_WRITER = "prompt_expansion_last_writer"
 OWN_ENCODER = "This checkpoint's text encoder"
 MAGIC_CHOICE = "Magic Prompt (Ideogram 4): "  # magiclora.MAGIC_CHOICE: an entry of Ideogram's Magic Prompt LoRA
 
+# Advanced > Cut-off: which candidates the writer samples from. Top p: the 20 likeliest words, cut where they reach
+# Top p (the trained way). Min p: every word at least Min p times as likely as the likeliest, at temperature 1.
+TOP_P, MIN_P = "Top p", "Min p"
+TEMPERATURE = {TOP_P: 0.6, MIN_P: 1.0}  # what choosing a cut-off sets the temperature to
+
 
 # Settings > Prompt Expansion: what becomes of a writer model of its own when a job's prompts are written. Left
 # alone it stays on the GPU, and Forge moves something out when it needs the memory, not necessarily the writer.
@@ -183,6 +188,13 @@ def pruna_hint() -> str:
     return ""
 
 
+def sampling_options(do_sample, temperature, top_p, cutoff, min_p) -> SamplingOptions:
+    """The panel's sampling: top k 20 and Top p, or with the Min p cut-off no top k or top p and min p instead."""
+    if cutoff == MIN_P and float(min_p or 0.0) > 0.0:
+        return SamplingOptions(do_sample=bool(do_sample), temperature=float(temperature), top_k=0, top_p=1.0, min_p=float(min_p))
+    return SamplingOptions(do_sample=bool(do_sample), temperature=float(temperature), top_p=float(top_p))
+
+
 class PromptExpansionScript(scripts.Script):
     warned_order = False
 
@@ -248,11 +260,28 @@ class PromptExpansionScript(scripts.Script):
                 seed = gr.Number(label="Expansion seed", info="-1 = random; else the first prompt's seed, +1 for each next one", value=-1, precision=0, elem_id=self.elem_id("seed"), scale=4)
                 random = ToolButton(value=random_symbol, elem_id=self.elem_id("random_seed"), tooltip="Random expansion seed")
                 reuse = ToolButton(value=reuse_symbol, elem_id=self.elem_id("reuse_seed"), tooltip="Reuse the start seed of the last job")
+            variety = gr.Slider(
+                label="Variety",
+                info="0 = off. Above 0, each further picture of the same prompt avoids details the earlier ones already used; the first keeps the usual ones. 0.5 is a good start. A picture remade alone then gets another text: its infotext holds the one it was made from",
+                minimum=0.0,
+                maximum=1.0,
+                step=0.05,
+                value=0.0,
+                elem_id=self.elem_id("variety"),
+            )
             with gr.Accordion("Advanced", open=False, elem_id=self.elem_id("advanced")):
                 with gr.Row():
                     do_sample = gr.Checkbox(label="Sampling", info="Off: always the most likely word, one text for equal prompts", value=True, elem_id=self.elem_id("sampling"))
                     temperature = gr.Slider(label="Temperature", minimum=0.1, maximum=1.5, step=0.05, value=0.6, elem_id=self.elem_id("temperature"), interactive=not magic_at_start)
                     top_p = gr.Slider(label="Top p", minimum=0.1, maximum=1.0, step=0.05, value=0.8, elem_id=self.elem_id("top_p"), interactive=not magic_at_start)
+                    min_p = gr.Slider(label="Min p", info="Keeps every word at least this share as likely as the likeliest", minimum=0.01, maximum=0.3, step=0.01, value=0.05, elem_id=self.elem_id("min_p"), visible=False)
+                    cutoff = gr.Radio(
+                        label="Cut-off",
+                        info="Top p: the 20 likeliest words, cut at Top p. Min p: temperature 1, and every word likely enough. With Magic Prompt, Min p applies to its first step",
+                        choices=[TOP_P, MIN_P],
+                        value=TOP_P,
+                        elem_id=self.elem_id("cutoff"),
+                    )
                 with gr.Row():
                     max_tokens = gr.Slider(label="Max new tokens", info="Upper limit for one text", minimum=64, maximum=2048, step=32, value=512, elem_id=self.elem_id("max_tokens"), interactive=not magic_at_start)
                     rows = gr.Slider(label="Prompts per pass", info="How many prompts are written side by side", minimum=1, maximum=32, step=1, value=10, elem_id=self.elem_id("rows"))
@@ -297,33 +326,47 @@ class PromptExpansionScript(scripts.Script):
             remember_preset(found.name)
             return found.text, bool(found.begin)
 
-        # what Magic Prompt does not use is greyed while it is the writer, so nobody edits an instruction that is not sent
-        unused = [preset, instruction, begin, words, temperature, top_p, max_tokens, thinking]
+        # what Magic Prompt does not use is greyed while it is the writer, so nobody edits an instruction that is not sent;
+        # its Temperature is live with Min p (Magic Prompt's first step), and Top p and Min p show by the cut-off
+        unused = [preset, instruction, begin, words, max_tokens, thinking]
+        sampling_boxes = [temperature, top_p, min_p]
 
-        def panel(name):
-            return [status_line(name), *(gr.update(interactive=not is_magic(name)) for _ in unused)]
+        def sampling_updates(name, cut, temperature_value=None):
+            magic, by_min_p = is_magic(name), cut == MIN_P
+            warm = gr.update(interactive=not magic or by_min_p) if temperature_value is None else gr.update(interactive=not magic or by_min_p, value=temperature_value)
+            return [warm, gr.update(interactive=not magic, visible=not by_min_p), gr.update(visible=by_min_p)]
 
-        def reload(current, writing):
+        def panel(name, cut):
+            return [status_line(name), *(gr.update(interactive=not is_magic(name)) for _ in unused), *sampling_updates(name, cut)]
+
+        def reload(current, writing, cut):
             head_fetch.forget_failures()  # a download that failed is tried again by the next job
             fresh = [item.name for item in preset_files.load()]
             offered = writer_names()
             writing = writing if writing in offered else OWN_ENCODER
-            return [gr.update(choices=fresh, value=current if current in fresh else (fresh[0] if fresh else None)), gr.update(choices=offered, value=writing), *panel(writing)]
+            return [gr.update(choices=fresh, value=current if current in fresh else (fresh[0] if fresh else None)), gr.update(choices=offered, value=writing), *panel(writing, cut)]
 
-        def pick_writer(name):
+        def pick_writer(name, cut):
             remember(LAST_WRITER, name)
-            return panel(name)
+            return panel(name, cut)
 
+        def pick_cutoff(cut, name):
+            """Min p is meant for temperature 1; going back to Top p brings back the usual 0.6."""
+            return sampling_updates(name, cut, TEMPERATURE.get(cut))
+
+        panel_boxes = [state_text, *unused, *sampling_boxes]
         preset.change(fn=pick, inputs=[preset], outputs=[instruction, begin], show_progress=False)
-        writer.change(fn=pick_writer, inputs=[writer], outputs=[state_text, *unused], show_progress=False)
-        refresh.click(fn=reload, inputs=[preset, writer], outputs=[preset, writer, state_text, *unused], show_progress=False)
+        writer.change(fn=pick_writer, inputs=[writer, cutoff], outputs=panel_boxes, show_progress=False)
+        refresh.click(fn=reload, inputs=[preset, writer, cutoff], outputs=[preset, writer, *panel_boxes], show_progress=False)
+        cutoff.change(fn=pick_cutoff, inputs=[cutoff, writer], outputs=sampling_boxes, show_progress=False)
         # opening the panel: the line and the greyed controls follow the writer shown, whatever the page started with
-        enabled.change(fn=panel, inputs=[writer], outputs=[state_text, *unused], show_progress=False)
+        enabled.change(fn=panel, inputs=[writer, cutoff], outputs=panel_boxes, show_progress=False)
         random.click(fn=lambda: -1, inputs=[], outputs=[seed], show_progress=False)
         reuse.click(fn=lambda: -1 if substitute.last_start_seed is None else substitute.last_start_seed, inputs=[], outputs=[seed], show_progress=False)
 
-        # the writer comes last: a call through the API that does not know it gets the checkpoint's text encoder
-        return [enabled, preset, instruction, words, seed, do_sample, temperature, top_p, max_tokens, rows, thinking, begin, encode_all, writer]
+        # newer controls come last: a call through the API that does not know them gets the checkpoint's text encoder,
+        # no Variety and the Top p cut-off
+        return [enabled, preset, instruction, words, seed, do_sample, temperature, top_p, max_tokens, rows, thinking, begin, encode_all, writer, variety, cutoff, min_p]
 
     @staticmethod
     def warn_tags(p):
@@ -350,7 +393,7 @@ class PromptExpansionScript(scripts.Script):
             return set()
         return {f"{type(script).__name__}@{os.path.basename(script.filename or '')}" for script in order[mine + 1 :]}
 
-    def process(self, p, enabled=False, preset=None, instruction="", words=0, seed=-1, do_sample=True, temperature=0.6, top_p=0.8, max_tokens=512, rows=10, thinking=False, begin=False, encode_all=True, writer=None, *_):
+    def process(self, p, enabled=False, preset=None, instruction="", words=0, seed=-1, do_sample=True, temperature=0.6, top_p=0.8, max_tokens=512, rows=10, thinking=False, begin=False, encode_all=True, writer=None, variety=0.0, cutoff=TOP_P, min_p=0.05, *_):
         if not enabled:
             return
         self.warn_tags(p)
@@ -378,7 +421,7 @@ class PromptExpansionScript(scripts.Script):
             preset_name=magic_prompt.MODE if magic_lora else preset_files.name_of(presets, instruction),
             words=0 if magic_lora else preset_files.effective_words(instruction, int(words or 0), chosen.words if chosen else 0),
             seed=-1 if seed is None else int(seed),
-            sampling=SamplingOptions(do_sample=bool(do_sample), temperature=float(temperature), top_p=float(top_p)),
+            sampling=sampling_options(do_sample, temperature, top_p, cutoff, min_p),
             max_new_tokens=int(max_tokens),
             rows_per_pass=int(rows),
             thinking=bool(thinking),
@@ -388,6 +431,7 @@ class PromptExpansionScript(scripts.Script):
             writer_file=writer_file,
             after_writing=AFTER_WRITING_CHOICES.get(getattr(shared.opts, AFTER_WRITING, ""), "keep"),
             magic_lora=magic_lora,
+            variety=max(0.0, min(1.0, float(variety or 0.0))),
         )
 
         later = self.scripts_after_me(p)

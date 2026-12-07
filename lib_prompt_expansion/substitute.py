@@ -18,7 +18,8 @@ from . import presets as preset_files
 from . import weights as prompt_weights
 from .adapters import after_writing, choose, tidy
 from .generator import UnsupportedEncoder
-from .sampling import SamplingOptions
+from .sampling import SamplingOptions, describe
+from .variety import Siblings
 from .writer import WriteOptions, Writer
 
 log = logging.getLogger("prompt_expansion")
@@ -48,6 +49,7 @@ class Settings:
     writer_file: str = ""  # a model file of its own to write with (adapters.file_adapter); empty: the checkpoint's text encoder
     after_writing: str = "keep"  # what becomes of a writer of its own when the prompts are written: keep, ram, release (adapters.after_writing)
     magic_lora: str = ""  # Ideogram's Magic Prompt LoRA: with a file here the prompts become Ideogram 4 captions (magic.py)
+    variety: float = 0.0  # 0 = off; above 0 the texts of one prompt in a job steer each other apart (variety.py)
 
 
 @dataclass
@@ -131,6 +133,37 @@ def split_tags(prompt: str) -> tuple[str, list[str]]:
 
 def join_tags(text: str, tags: list[str]) -> str:
     return text if not tags else (text + " " + " ".join(tags)).strip()
+
+
+def steering(requests: list, seeds: list, sampled: bool, strength: float, rows_per_pass: int) -> list:
+    """With Variety, what each row's text depends on beyond its own request: the rows of its group written before it
+    (their seeds; with sampling off, how many) and how the job is split into passes. None without Variety, so equal
+    requests on sampling off share one answer as before."""
+    if strength <= 0.0:
+        return [None] * len(requests)
+    seen: dict = {}
+    out = []
+    for request, seed in zip(requests, seeds):
+        before = seen.setdefault(request, [])
+        out.append((strength, int(rows_per_pass), tuple(before) if sampled else len(before)) if request else None)
+        before.append(seed)
+    return out
+
+
+def whole_groups(todo: list, keys: list, requests: list, answers: dict) -> int:
+    """With Variety a row's text depends on what its siblings wrote in this job, so a group with any row to write is
+    written whole: its rows that the cache holds are written again. Adds them to `todo` (kept in job order) and
+    returns how many."""
+    missing = {requests[index] for index in todo}
+    taken = set(todo)
+    added = 0
+    for index, key in enumerate(keys):
+        if key is not None and index not in taken and requests[index] in missing:
+            todo.append(index)
+            answers[key] = None
+            added += 1
+    todo.sort()
+    return added
 
 
 def clear_cache():
@@ -228,9 +261,12 @@ def _expand(p, settings, state, adapter, comments_follow, writer_factory, report
     systems = [preset_files.fill(preset_files.select(instruction, text) if conditional else instruction, settings.words, seed if sampled else 0, request=text) for (text, _tags), seed in zip(parts, seeds)]
     # the request as the encoder gets it: the preset's "# replace in request:" rules (conditions look at the request as typed)
     asked = [preset_files.rewrite_request(instruction, text) if conditional and text else text for text, _tags in parts]
+    strength = max(0.0, float(getattr(settings, "variety", 0.0) or 0.0))
+    # with Variety the rows of one prompt (the request as the encoder gets it) steer each other apart
+    steer = steering([asked[index] if text else None for index, (text, _tags) in enumerate(parts)], seeds, sampled, strength, settings.rows_per_pass)
     keys: list[Optional[tuple]] = []
-    for (text, _tags), seed, system in zip(parts, seeds, systems):
-        keys.append((id(adapter.transformer), adapter.label, system, text, options.max_new_tokens, thinking, bool(settings.begin), sampling.key(), seed if sampled else None) if text else None)
+    for (text, _tags), seed, system, steered in zip(parts, seeds, systems, steer):
+        keys.append((id(adapter.transformer), adapter.label, system, text, options.max_new_tokens, thinking, bool(settings.begin), sampling.key(), seed if sampled else None, steered) if text else None)
 
     answers: dict[tuple, Optional[str]] = {}
     todo: list[int] = []
@@ -245,6 +281,8 @@ def _expand(p, settings, state, adapter, comments_follow, writer_factory, report
             answers[key] = None
             todo.append(index)
     report.reused += sum(1 for key in keys if key is not None) - len(answers)
+    if strength > 0.0 and todo:
+        report.reused -= whole_groups(todo, keys, asked, answers)
 
     if todo:
         def should_stop() -> bool:
@@ -259,8 +297,9 @@ def _expand(p, settings, state, adapter, comments_follow, writer_factory, report
                 begun = {"starts": [asked[index] for index in todo]} if settings.begin else {}
                 # named only when switched off, as `starts` is named only when used: a writer need not know them
                 speed = {name: False for name in ("replay", "int8_kernel") if not getattr(settings, name)}
+                steered = {"variety": Siblings(strength), "groups": [asked[index] for index in todo]} if strength > 0.0 else {}
                 started = time.perf_counter()
-                written = session.write_many([systems[index] for index in todo] if conditional else systems[todo[0]], [asked[index] for index in todo], options, [seeds[index] for index in todo], rows_per_pass=settings.rows_per_pass, should_stop=should_stop, on_progress=progress, **begun, **speed)
+                written = session.write_many([systems[index] for index in todo] if conditional else systems[todo[0]], [asked[index] for index in todo], options, [seeds[index] for index in todo], rows_per_pass=settings.rows_per_pass, should_stop=should_stop, on_progress=progress, **begun, **speed, **steered)
                 report.writing = time.perf_counter() - started
         finally:
             # a writer of its own makes room for the image model now, when the settings say so; also after a failure
@@ -328,4 +367,13 @@ def _expand(p, settings, state, adapter, comments_follow, writer_factory, report
     extra["Expansion writer"] = PerImage(expanded, [wrote if source is not None else None for source in sources])
     if sampled:
         extra["Expansion seed"] = PerImage(expanded, used_seeds)
+    note_settings(extra, expanded, sources, strength, describe(sampling))
     extra["Expansion source"] = PerImage(expanded, sources)
+
+
+def note_settings(extra: dict, expanded: list, sources: list, strength: float, sampling_note: Optional[str]) -> None:
+    """The infotext entries of Variety and of min p sampling, for the expanded images, when they were used."""
+    if strength > 0.0:
+        extra["Expansion variety"] = PerImage(expanded, [f"{strength:g}" if source is not None else None for source in sources])
+    if sampling_note:
+        extra["Expansion sampling"] = PerImage(expanded, [sampling_note if source is not None else None for source in sources])

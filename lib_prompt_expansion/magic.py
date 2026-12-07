@@ -91,28 +91,34 @@ def adapter_for(p, lora_path: str):
     return find(getattr(p, "sd_model", None), lora_path)
 
 
+# the panel hides these while Magic Prompt is the writer, whatever the line says before it
+HIDDEN = (
+    " Magic Prompt brings its own instructions and length, so the preset, the expansion prompt, Start with my prompt, Length, Top p, "
+    "Max new tokens and Thinking are hidden (Temperature too, unless Min p is chosen); they come back with another writer."
+)
+
+
 def status(sd_model, found, loaded=None, library=None) -> tuple[bool, str]:
     """For the panel: whether Magic Prompt can run with this LoRA (a magiclora.MagicFile) and the loaded checkpoint,
-    and one line saying so. Loads nothing."""
+    and one line saying so, which ends by saying what the panel hides. Loads nothing."""
     if found.problem:
-        return False, f"Not offered: {found.refusal()}."
+        return False, f"Not offered: {found.refusal()}." + HIDDEN
     if sd_model is None or type(sd_model).__name__ == "FakeInitialModel":
-        return False, "No checkpoint is loaded yet. Magic Prompt runs with an Ideogram 4 checkpoint; that is checked when you generate."
+        return False, "No checkpoint is loaded yet. Magic Prompt runs with an Ideogram 4 checkpoint; that is checked when you generate." + HIDDEN
     if not getattr(sd_model, "is_ideogram4", False):
-        return False, f"Not available: {NOT_IDEOGRAM}."
+        return False, f"Not available: {NOT_IDEOGRAM}." + HIDDEN
     try:
         adapter = find(sd_model, found.path, loaded, library)
     except UnsupportedEncoder as reason:
-        return False, f"Not available for this checkpoint: {reason}."
+        return False, f"Not available for this checkpoint: {reason}." + HIDDEN
     head = getattr(adapter, "head_file", None)
     head = f" Output head from {os.path.basename(head)}." if head and os.path.dirname(os.path.abspath(head)) == os.path.dirname(os.path.abspath(found.path)) else ""
     sampling = "" if found.sampling_from else f" (no {magiclora.GENERATION_CONFIG} found: the trained values)"
     return True, (
         f"Writer: {adapter.label}, this checkpoint's text encoder, with {magiclora.LABEL} ({found.name}).{head} "
         "It writes the JSON caption Ideogram 4 reads, in two steps, for text to image (with an img2img or ImageStitch picture that makes an edit, the prompts are used as typed). "
-        f"The LoRA's own sampling is used{sampling}; with Min p chosen under Advanced, the first step uses Min p and the Temperature beside it. Variety applies to the first step. "
-        "The preset, the expansion prompt, Start with my prompt, Length, Top p, Max new tokens and Thinking do not apply."
-    )
+        f"The LoRA's own sampling is used{sampling}; with Min p chosen under Advanced, the first step uses Min p and the Temperature beside it. Variety applies to the first step."
+    ) + HIDDEN
 
 
 HINT = (

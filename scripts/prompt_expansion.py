@@ -154,7 +154,7 @@ def status_line(writer=None) -> str:
     if chosen in magic:
         return magic_prompt.status(model, magic[chosen])[1] + passed_over
     if is_magic(chosen):
-        return f"{chosen[len(MAGIC_CHOICE):]} is not in the LoRA folders any more; press refresh." + passed_over
+        return f"{chosen[len(MAGIC_CHOICE):]} is not in the LoRA folders any more; press refresh." + magic_prompt.HIDDEN + passed_over
     path = files.get(chosen)
     if path is not None:
         return status(None, path)[1] + passed_over
@@ -228,35 +228,40 @@ class PromptExpansionScript(scripts.Script):
         with InputAccordion(False, label=TITLE, elem_id=self.elem_id("enable")) as enabled:
             # read again at every page load, like the writer below it: the line speaks of the writer that is chosen
             state_text = gr.Markdown(value=status_line, elem_id=self.elem_id("status"))
-            writer = gr.Dropdown(
-                label="Writer",
-                info="What writes the expansion: the text encoder of the loaded checkpoint; with an Ideogram 4 checkpoint, Magic Prompt (Ideogram's LoRA from a LoRA folder, writing Ideogram 4's JSON caption); or any file of the text encoder folders that can write (Qwen3, Qwen3-VL, Qwen3.5, Molmo2), loaded as a model of its own; that works with every checkpoint",
-                choices=writers,
-                value=lambda: remembered_writer(writers),
-                elem_id=self.elem_id("writer"),
-            )
+            # refresh sits by the writer: it reloads the writer list and the presets, and checks the loaded checkpoint
             with gr.Row():
-                preset = gr.Dropdown(label="Preset", choices=names, value=opening_name, elem_id=self.elem_id("preset"), scale=8, interactive=not magic_at_start)
-                refresh = ToolButton(value=refresh_symbol, elem_id=self.elem_id("refresh"), tooltip="Reload the preset files, check the loaded checkpoint, and let a failed download be tried again")
+                writer = gr.Dropdown(
+                    label="Writer",
+                    info="What writes the expansion: the text encoder of the loaded checkpoint; with an Ideogram 4 checkpoint, Magic Prompt (Ideogram's LoRA from a LoRA folder, writing Ideogram 4's JSON caption); or any file of the text encoder folders that can write (Qwen3, Qwen3-VL, Qwen3.5, Molmo2), loaded as a model of its own; that works with every checkpoint",
+                    choices=writers,
+                    value=lambda: remembered_writer(writers),
+                    elem_id=self.elem_id("writer"),
+                    scale=8,
+                )
+                refresh = ToolButton(value=refresh_symbol, elem_id=self.elem_id("refresh"), tooltip="Reload the writer list and the preset files, check the loaded checkpoint, and let a failed download be tried again")
+            # what Magic Prompt does not use is hidden while it is the writer (it brings its own instructions and length).
+            # Built hidden only when Magic Prompt is the writer at start: Forge's ui-config records "visible" only for
+            # controls built visible, so a control is never kept hidden by a value saved at another start.
+            preset = gr.Dropdown(label="Preset", choices=names, value=opening_name, elem_id=self.elem_id("preset"), visible=not magic_at_start)
             instruction = gr.Textbox(
                 label="Expansion prompt",
                 info="The instruction given to the text encoder; your prompt follows as the request. {words} is replaced by the length. Edit freely.",
                 lines=6,
                 value=opening_text,
                 elem_id=self.elem_id("instruction"),
-                interactive=not magic_at_start,
+                visible=not magic_at_start,
             )
             begin = gr.Checkbox(
                 label="Start with my prompt",
                 info="The expansion begins with your prompt, word for word, and continues it. Each preset sets this; off for presets that rewrite or translate.",
                 value=opening_begin,
                 elem_id=self.elem_id("begin"),
-                interactive=not magic_at_start,
+                visible=not magic_at_start,
             )
             for component in (writer, preset, instruction, begin):
                 component.do_not_save_to_config = True
             with gr.Row():
-                words = gr.Slider(label="Length (words)", info="0 = the preset's own length", minimum=0, maximum=400, step=10, value=0, elem_id=self.elem_id("words"), scale=6, interactive=not magic_at_start)
+                words = gr.Slider(label="Length (words)", info="0 = the preset's own length", minimum=0, maximum=400, step=10, value=0, elem_id=self.elem_id("words"), scale=6, visible=not magic_at_start)
                 seed = gr.Number(label="Expansion seed", info="-1 = random; else the first prompt's seed, +1 for each next one", value=-1, precision=0, elem_id=self.elem_id("seed"), scale=4)
                 random = ToolButton(value=random_symbol, elem_id=self.elem_id("random_seed"), tooltip="Random expansion seed")
                 reuse = ToolButton(value=reuse_symbol, elem_id=self.elem_id("reuse_seed"), tooltip="Reuse the start seed of the last job")
@@ -272,8 +277,8 @@ class PromptExpansionScript(scripts.Script):
             with gr.Accordion("Advanced", open=False, elem_id=self.elem_id("advanced")):
                 with gr.Row():
                     do_sample = gr.Checkbox(label="Sampling", info="Off: always the most likely word, one text for equal prompts", value=True, elem_id=self.elem_id("sampling"))
-                    temperature = gr.Slider(label="Temperature", minimum=0.1, maximum=1.5, step=0.05, value=0.6, elem_id=self.elem_id("temperature"), interactive=not magic_at_start)
-                    top_p = gr.Slider(label="Top p", minimum=0.1, maximum=1.0, step=0.05, value=0.8, elem_id=self.elem_id("top_p"), interactive=not magic_at_start)
+                    temperature = gr.Slider(label="Temperature", minimum=0.1, maximum=1.5, step=0.05, value=0.6, elem_id=self.elem_id("temperature"), visible=not magic_at_start)
+                    top_p = gr.Slider(label="Top p", minimum=0.1, maximum=1.0, step=0.05, value=0.8, elem_id=self.elem_id("top_p"), visible=not magic_at_start)
                     min_p = gr.Slider(label="Min p", info="Keeps every word at least this share as likely as the likeliest", minimum=0.01, maximum=0.3, step=0.01, value=0.05, elem_id=self.elem_id("min_p"), visible=False)
                     cutoff = gr.Radio(
                         label="Cut-off",
@@ -283,9 +288,9 @@ class PromptExpansionScript(scripts.Script):
                         elem_id=self.elem_id("cutoff"),
                     )
                 with gr.Row():
-                    max_tokens = gr.Slider(label="Max new tokens", info="Upper limit for one text", minimum=64, maximum=2048, step=32, value=512, elem_id=self.elem_id("max_tokens"), interactive=not magic_at_start)
+                    max_tokens = gr.Slider(label="Max new tokens", info="Upper limit for one text", minimum=64, maximum=2048, step=32, value=512, elem_id=self.elem_id("max_tokens"), visible=not magic_at_start)
                     rows = gr.Slider(label="Prompts per pass", info="How many prompts are written side by side", minimum=1, maximum=32, step=1, value=10, elem_id=self.elem_id("rows"))
-                    thinking = gr.Checkbox(label="Thinking", info="Reason before writing (Qwen3-4B, and Qwen3-8B with its own output head; the other encoders ignore it). Much slower; set Max new tokens to 1500 or more", value=False, elem_id=self.elem_id("thinking"), interactive=not magic_at_start)
+                    thinking = gr.Checkbox(label="Thinking", info="Reason before writing (Qwen3-4B, and Qwen3-8B with its own output head; the other encoders ignore it). Much slower; set Max new tokens to 1500 or more", value=False, elem_id=self.elem_id("thinking"), visible=not magic_at_start)
                 encode_all = gr.Checkbox(
                     label="Encode all prompts at once",
                     info="With a batch count above one: the text encoder is loaded once for the job, not once for every image. Stands down for weights, input images and hires fix.",
@@ -326,18 +331,18 @@ class PromptExpansionScript(scripts.Script):
             remember_preset(found.name)
             return found.text, bool(found.begin)
 
-        # what Magic Prompt does not use is greyed while it is the writer, so nobody edits an instruction that is not sent;
-        # its Temperature is live with Min p (Magic Prompt's first step), and Top p and Min p show by the cut-off
+        # what Magic Prompt does not use is hidden while it is the writer, so nobody edits an instruction that is not sent;
+        # its Temperature shows with Min p (Magic Prompt's first step); Top p and Min p show by the cut-off
         unused = [preset, instruction, begin, words, max_tokens, thinking]
         sampling_boxes = [temperature, top_p, min_p]
 
         def sampling_updates(name, cut, temperature_value=None):
             magic, by_min_p = is_magic(name), cut == MIN_P
-            warm = gr.update(interactive=not magic or by_min_p) if temperature_value is None else gr.update(interactive=not magic or by_min_p, value=temperature_value)
-            return [warm, gr.update(interactive=not magic, visible=not by_min_p), gr.update(visible=by_min_p)]
+            warm = gr.update(visible=not magic or by_min_p) if temperature_value is None else gr.update(visible=not magic or by_min_p, value=temperature_value)
+            return [warm, gr.update(visible=not magic and not by_min_p), gr.update(visible=by_min_p)]
 
         def panel(name, cut):
-            return [status_line(name), *(gr.update(interactive=not is_magic(name)) for _ in unused), *sampling_updates(name, cut)]
+            return [status_line(name), *(gr.update(visible=not is_magic(name)) for _ in unused), *sampling_updates(name, cut)]
 
         def reload(current, writing, cut):
             head_fetch.forget_failures()  # a download that failed is tried again by the next job
@@ -359,7 +364,7 @@ class PromptExpansionScript(scripts.Script):
         writer.change(fn=pick_writer, inputs=[writer, cutoff], outputs=panel_boxes, show_progress=False)
         refresh.click(fn=reload, inputs=[preset, writer, cutoff], outputs=[preset, writer, *panel_boxes], show_progress=False)
         cutoff.change(fn=pick_cutoff, inputs=[cutoff, writer], outputs=sampling_boxes, show_progress=False)
-        # opening the panel: the line and the greyed controls follow the writer shown, whatever the page started with
+        # opening the panel: the line and the hidden controls follow the writer shown, whatever the page started with
         enabled.change(fn=panel, inputs=[writer, cutoff], outputs=panel_boxes, show_progress=False)
         random.click(fn=lambda: -1, inputs=[], outputs=[seed], show_progress=False)
         reuse.click(fn=lambda: -1 if substitute.last_start_seed is None else substitute.last_start_seed, inputs=[], outputs=[seed], show_progress=False)

@@ -26,12 +26,19 @@ on the MOSS-Image encoder).
 The recording ends at the hidden state. The output head runs after it in the ordinary way: it is one operation,
 and it may be anything (a layer Forge loaded, a matrix read from another file).
 
-On the plain llama stacks a replay gives the decoder's numbers bit for bit, in every test so far. On Qwen3.5 the
-last bit of an attention result can differ, because attention over the whole cache behind a mask does not round
-like attention over the part written so far. That is one step of bf16, it does not grow, and it moves about one
-first choice in a hundred to what was the second, a near tie.
+On the plain llama stacks a replay gives the decoder's numbers bit for bit with PyTorch's own attention kernels. On
+Qwen3.5 the last bit of an attention result can differ, because attention over the whole cache behind a mask does
+not round like attention over the part written so far. That is one step of bf16, it does not grow, and it moves
+about one first choice in a hundred to what was the second, a near tie.
+
+Attention runs on cuDNN's kernel where it can (attention_backends): with one query per row over a long cache it is
+five times faster than the kernel PyTorch picks, and for Magic Prompt, whose calls keep room for 4,096 new tokens,
+attention was most of a step. Its eager and recorded results differ by rounding, which the first-replay check
+allows for (AGREEMENT).
 """
 
+import contextlib
+import inspect
 from typing import Optional
 
 import torch
@@ -41,8 +48,12 @@ from backend.nn.llm import llama as forge_llama
 TAG = "[Prompt Expansion]"
 
 # Cosine similarity between the decoder's hidden state and the first replay's, the worst row. The two do the
-# same arithmetic and differ by rounding only (measured: 0.9999 and better on every supported encoder).
-AGREEMENT = 0.999
+# same arithmetic and differ by rounding only: 0.9999 and better with PyTorch's own attention kernels. cuDNN's
+# attention (attention_backends) rounds the eager step and the recorded one a little differently, and the int8
+# kernel, which rounds every activation to 8 bits, carries that through the stack: 0.9981 to 0.9988 on Qwen3-VL 8B
+# int8 ConvRot, with and without Magic Prompt's LoRA. A recording that is wrong scores far lower: the position
+# one token back 0.935, the new position left hidden 0.655.
+AGREEMENT = 0.995
 
 NO_CUDA = "the text encoder is not on a CUDA device"  # nothing to tell anybody: there is no faster way here
 
@@ -52,6 +63,27 @@ last_reason: Optional[str] = None  # why the last pass was written without the r
 
 class Unsuited(Exception):
     """The step cannot be recorded for this decoder. The message says why."""
+
+
+def attention_backends():
+    """While a step is recorded: cuDNN's attention first, then PyTorch's usual order.
+
+    A step attends with one query per row over the whole cache, behind a mask, with fewer key heads than query
+    heads. For that PyTorch picks its memory-efficient kernel, which works through the cache slowly when there is a
+    single query: on an RTX 5090, ten rows over a cache of 6,000 positions (Magic Prompt's caption call) took
+    1.05 ms per layer, 38 of a step's 44 ms, reading the cache at about 230 GB/s. cuDNN's kernel does the same in
+    0.20 ms. Its results agree with an fp32 reference as closely as the other kernel's. Where cuDNN cannot run
+    (another GPU, an older PyTorch, a shape it refuses) PyTorch takes the next kernel in the list, the one it
+    would have used anyway. The choice is made while recording, so the replays run the chosen kernel."""
+    try:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        if "set_priority" not in inspect.signature(sdpa_kernel).parameters:
+            return contextlib.nullcontext()
+        order = [SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+        return sdpa_kernel(order, set_priority=True)
+    except Exception:  # noqa: BLE001 - the usual order is a fine answer
+        return contextlib.nullcontext()
 
 
 def _say(reason: str):
@@ -150,6 +182,18 @@ class Step:
 
     # --- recording and replaying
 
+    def warm_attention(self):
+        """One attention call of the step's shape, with a query of zeros, outside the recording: a kernel that builds
+        a plan or takes scratch memory at its first call does it here. Writes nothing."""
+        caches = self.caches()
+        if not caches:
+            return
+        keys, values = caches[0]
+        heads = int(getattr(self.decoder.config, "num_attention_heads", keys.shape[1]))
+        query = torch.zeros((keys.shape[0], heads, 1, keys.shape[-1]), dtype=keys.dtype, device=keys.device)
+        extra = {"enable_gqa": True} if heads != keys.shape[1] else {}
+        forge_llama.attention_function(query, keys, values, heads, mask=self.mask, skip_reshape=True, **extra)
+
     def load(self, tokens: list[int]):
         self.tokens.copy_(torch.tensor(tokens, dtype=torch.long).unsqueeze(1))
         self.mask.index_fill_(3, self.position, 0.0)
@@ -173,11 +217,12 @@ class Step:
             # matrix product on a stream. The recording gets a stream of its own, and one small product is done
             # on it beforehand.
             stream = torch.cuda.Stream(device=self.decoder.device)
-            with torch.cuda.stream(stream):
+            with torch.cuda.stream(stream), attention_backends():
                 warm = torch.ones((2, 2), dtype=self.decoder.dtype, device=self.decoder.device)
                 torch.mm(warm, warm)
                 del warm
-            with streams_off(self.decoder), torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                self.warm_attention()  # the attention kernel prepares itself outside the recording
+            with streams_off(self.decoder), attention_backends(), torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
                 self.hidden.copy_(self.compute())
             graph.replay()
             agreement = float(torch.nn.functional.cosine_similarity(self.hidden.float(), expected.float(), dim=-1).min())

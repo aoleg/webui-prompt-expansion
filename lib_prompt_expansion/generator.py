@@ -20,7 +20,7 @@ import torch
 from backend import memory_management
 from backend.nn.llm import llama as forge_llama
 
-from .replay import Stepper, streams_off
+from .replay import Stepper, attention_backends, streams_off
 from .sampling import BatchSampler, SamplingOptions
 
 
@@ -277,8 +277,10 @@ def generate_batch(
     stops = set(stop_ids)
     active = [True] * rows
 
-    # with --cuda-stream Forge waits for a side stream on every layer call; nothing is being moved here
-    with streams_off(decoder):
+    # with --cuda-stream Forge waits for a side stream on every layer call; nothing is being moved here. The
+    # decoder's own steps attend with the kernel the recorded step uses (replay.attention_backends), so that the
+    # first replay is compared with a step that did the same arithmetic
+    with streams_off(decoder), attention_backends():
         logits = head(decoder.feed_rows([[pad_id] * pad + list(prompt) for pad, prompt in zip(pads, prompts)]))
         stepper = Stepper(decoder, head, enabled=replay)
         written = 0

@@ -160,7 +160,7 @@ def read_header(path: str) -> tuple[dict, dict]:
             raise ValueError("not a safetensors header")
         raw = handle.read(size)
     # nearly every file is told apart here, without parsing: a T5 or a CLIP has no table of this name, no head and no
-    # LoRA matrices (what a file is as Ideogram's Magic Prompt LoRA is remembered here too, magiclora.py)
+    # LoRA matrices (what a file is as Ideogram 4.6's magic-prompt LoRA is remembered here too, magiclora.py)
     if b"embed_tokens.weight" not in raw and molmo.EMBEDDING.encode("ascii") not in raw and HEAD.encode("ascii") not in raw and b"lora_" not in raw:
         return {}, {}
     tensors = json.loads(raw)
@@ -170,7 +170,7 @@ def read_header(path: str) -> tuple[dict, dict]:
 
 def _entry(path: str) -> dict:
     """What is remembered about a file: {"said": what describe() says or None, "head": the shape of an output head
-    in it or None, "magic": what it is as Ideogram's Magic Prompt LoRA (magiclora.header_facts) or None}."""
+    in it or None, "magic": what it is as Ideogram 4.6's magic-prompt LoRA (magiclora.header_facts) or None}."""
     from . import magiclora
 
     tensors, metadata = read_header(path)

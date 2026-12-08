@@ -48,7 +48,7 @@ class Settings:
     int8_kernel: bool = True  # int8 ConvRot encoders write through the fused int8 kernel (int8kernel.py)
     writer_file: str = ""  # a model file of its own to write with (adapters.file_adapter); empty: the checkpoint's text encoder
     after_writing: str = "keep"  # what becomes of a writer of its own when the prompts are written: keep, ram, release (adapters.after_writing)
-    magic_lora: str = ""  # Ideogram's Magic Prompt LoRA: with a file here the prompts become Ideogram 4 captions (magic.py)
+    magic_lora: str = ""  # Ideogram 4.6's magic-prompt LoRA: with a file here the prompts become Ideogram 4 captions (magic.py)
     variety: float = 0.0  # 0 = off; above 0 the texts of one prompt in a job steer each other apart (variety.py)
 
 

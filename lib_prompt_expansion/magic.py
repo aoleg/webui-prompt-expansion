@@ -1,4 +1,4 @@
-"""Magic Prompt: Ideogram 4's own text encoder, with Ideogram's Magic Prompt LoRA on it, writes the JSON caption the
+"""Magic Prompt: Ideogram 4's own text encoder, with Ideogram 4.6's magic-prompt LoRA on it, writes the JSON caption the
 image model reads. Two calls per prompt, as in Ideogram's pipeline:
 
 1. the brief: the request and the image's aspect ratio in, a short JSON object out whose `prompt` is a structured
@@ -21,7 +21,7 @@ import re
 from dataclasses import replace
 from typing import Optional
 
-from . import jsoncaption, magiclora
+from . import fetch, jsoncaption, magicfetch, magiclora
 from . import weights as prompt_weights
 from .adapters import find_adapter, release_file_adapter
 from .generator import UnsupportedEncoder
@@ -71,7 +71,7 @@ def find(sd_model, lora_path: str, loaded=None, library=None):
     """The checkpoint's own text encoder, with the model's own head found beside the LoRA when its file has none.
     Changes nothing (the panel asks it too). Raises UnsupportedEncoder with the reason."""
     loaded = list(loaded_files() if loaded is None else loaded)
-    library = list(library_files() if library is None else library) + magiclora.beside_heads(lora_path)
+    library = list(library_files() if library is None else library) + magiclora.beside_heads(lora_path) + fetch.existing(magicfetch.HEAD, loaded)
     adapter = find_adapter(sd_model, head_files=loaded, library=library)
     if adapter.label != "Qwen3-VL 8B":
         raise UnsupportedEncoder(f"Magic Prompt needs Ideogram 4's Qwen3-VL 8B text encoder; this checkpoint's is {adapter.label}")
@@ -83,6 +83,15 @@ def find(sd_model, lora_path: str, loaded=None, library=None):
         if find_head_file(loaded, *size) is None:
             raise UnsupportedEncoder(NO_HEAD)
     return adapter
+
+
+def missing_head(sd_model, lora_path: str) -> bool:
+    """Whether Magic Prompt stands down only because the encoder file has no output head and none is on disk."""
+    try:
+        find(sd_model, lora_path)
+    except UnsupportedEncoder as reason:
+        return str(reason) == NO_HEAD
+    return False
 
 
 def adapter_for(p, lora_path: str):
@@ -122,9 +131,17 @@ def status(sd_model, found, loaded=None, library=None) -> tuple[bool, str]:
 
 
 HINT = (
-    " Ideogram 4 has a Magic Prompt LoRA of its own: put Ideogram's magic_prompt_lora folder (or the converted single file) into a LoRA folder, "
+    " Ideogram 4 has a Magic Prompt of its own, Ideogram 4.6's magic-prompt LoRA: put Ideogram's magic_prompt_lora folder (or the converted single file) into a LoRA folder, "
     "for example models/Lora/qwen3vl_8b/, and press refresh; it then appears in the Writer list."
 )
+HINT_DOWNLOAD = (
+    " Ideogram 4 has a Magic Prompt of its own, Ideogram 4.6's magic-prompt LoRA: press refresh, and the Writer list offers it, downloaded on first use."
+)
+
+
+def hint() -> str:
+    """The word in the status line when an Ideogram checkpoint is loaded and no magic-prompt LoRA is on disk."""
+    return HINT_DOWNLOAD if magicfetch.record() is not None and fetch.allowed() else HINT
 
 
 _TAG = re.compile(r"<lora:([^:>]+)", re.IGNORECASE)

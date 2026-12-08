@@ -1,8 +1,9 @@
-"""Ideogram's Magic Prompt LoRA on the writer: recognised by its tensors, loaded once, added for a writing session.
+"""Ideogram 4.6's magic-prompt LoRA on the writer: recognised by its tensors, loaded once, added for a writing session.
 
-Ideogram 4 reads a structured JSON caption. Ideogram trained a LoRA for Qwen3-VL 8B, the text encoder Ideogram 4
-loads anyway, that turns a short request into that caption: Ideogram's Magic Prompt LoRA. Its weights are
-Ideogram's, under their own non-commercial licence; this extension ships none of them and reads the user's copy.
+Ideogram 4 reads a structured JSON caption. Ideogram 4.6 dev comes with a LoRA for Qwen3-VL 8B, the text encoder the
+image model loads anyway, that turns a short request into that caption: Ideogram 4.6's magic-prompt LoRA. Its weights
+are Ideogram's, under the Ideogram 4.6 Non-Commercial licence; this extension ships none of them and reads the user's
+copy (put into a LoRA folder by hand, or downloaded on first use by magicfetch.py).
 
 Two forms are read:
 - Ideogram's adapter folder as shipped: `adapter_model.safetensors` (PEFT, fp32) with `adapter_config.json`,
@@ -36,7 +37,7 @@ from typing import Any, Optional
 FORMAT = "ideogram4-magic-prompt-lora"  # the metadata marker of a converted file
 FORMAT_VERSION = "1"
 CONVERTED_NAME = "ideogram4_magic_prompt_lora_fp16.safetensors"
-LABEL = "Ideogram's Magic Prompt LoRA"
+LABEL = "Ideogram 4.6's magic-prompt LoRA"
 
 LAYERS = 36
 # the adapted linears of one layer of Qwen3-VL 8B's language model: (out, in)
@@ -69,7 +70,7 @@ _DOWN = {"lora_A": "A", "lora_down": "A", "lora_B": "B", "lora_up": "B"}
 
 
 class MagicLoraError(Exception):
-    """The file cannot be used as Ideogram's Magic Prompt LoRA; the message says why."""
+    """The file cannot be used as Ideogram 4.6's magic-prompt LoRA; the message says why."""
 
 
 def _part(attention_or_mlp: str, name: str) -> str:
@@ -148,11 +149,11 @@ def header_facts(tensors: dict, metadata: Optional[dict] = None) -> Optional[dic
             ranks.add(a[0])
             facts["pairs"] += 1
     if missing:
-        facts["problem"] = f"is not a whole Magic Prompt LoRA: {missing} of the {LAYERS * len(PARTS)} adapted layers of the language model are missing"
+        facts["problem"] = f"is not a whole magic-prompt LoRA: {missing} of the {LAYERS * len(PARTS)} adapted layers of the language model are missing"
         facts["brief"] = "a partial LoRA"
         return facts
     if len(ranks) != 1:
-        facts["problem"] = f"has layers of different ranks ({', '.join(str(r) for r in sorted(ranks))}), which Ideogram's Magic Prompt LoRA does not"
+        facts["problem"] = f"has layers of different ranks ({', '.join(str(r) for r in sorted(ranks))}), which Ideogram 4.6's magic-prompt LoRA does not"
         facts["brief"] = "a LoRA of mixed ranks"
         return facts
     facts["rank"] = ranks.pop()
@@ -346,7 +347,8 @@ def folder_files(folders) -> list[str]:
     return found
 
 
-MAGIC_CHOICE = "Magic Prompt (Ideogram 4): "  # the beginning of every Magic Prompt entry in the writer list
+MAGIC_CHOICE = "Magic Prompt (Ideogram 4.6): "  # the beginning of every Magic Prompt entry in the writer list
+OLD_CHOICE = "Magic Prompt (Ideogram 4): "  # the same before version 1.0.0, as a remembered choice or an API call may name it
 
 
 def offered(folders=None) -> tuple[dict, list]:
@@ -447,7 +449,7 @@ def load(path: str) -> MagicLora:
         return _loaded[1]
     found = look(path)
     if found is None:
-        raise MagicLoraError(f"{os.path.basename(path)} is not Ideogram's Magic Prompt LoRA")
+        raise MagicLoraError(f"{os.path.basename(path)} is not Ideogram 4.6's magic-prompt LoRA")
     if found.problem:
         raise MagicLoraError(found.refusal())
     _loaded = None  # the old one goes before the new one is read
@@ -641,7 +643,7 @@ def convert(folder: str, out: Optional[str] = None) -> str:
 def main(arguments: Optional[list[str]] = None) -> int:
     import argparse
 
-    parser = argparse.ArgumentParser(prog="python -m lib_prompt_expansion.magiclora", description="Convert Ideogram's Magic Prompt LoRA folder into one fp16 file with its system prompts and settings in the metadata.")
+    parser = argparse.ArgumentParser(prog="python -m lib_prompt_expansion.magiclora", description="Convert Ideogram 4.6's magic-prompt LoRA folder into one fp16 file with its system prompts and settings in the metadata.")
     parser.add_argument("folder", help="the adapter folder (adapter_model.safetensors, adapter_config.json, system_prompts.json, generation_config.json), or the adapter file in it")
     parser.add_argument("--out", help=f"the file to write (default: {CONVERTED_NAME} in the folder)")
     options = parser.parse_args(arguments)

@@ -7,6 +7,7 @@ import gradio as gr
 from lib_prompt_expansion import encode_once
 from lib_prompt_expansion import fetch as head_fetch
 from lib_prompt_expansion import magic as magic_prompt
+from lib_prompt_expansion import magicfetch
 from lib_prompt_expansion import presets as preset_files
 from lib_prompt_expansion import substitute
 from lib_prompt_expansion.adapters import status
@@ -36,7 +37,8 @@ LAST_PRESET = "prompt_expansion_last_preset"
 # a model of its own (recognised by its tensors). The choice is kept like the preset, by the name it has in the list.
 LAST_WRITER = "prompt_expansion_last_writer"
 OWN_ENCODER = "This checkpoint's text encoder"
-MAGIC_CHOICE = "Magic Prompt (Ideogram 4): "  # magiclora.MAGIC_CHOICE: an entry of Ideogram's Magic Prompt LoRA
+MAGIC_CHOICE = "Magic Prompt (Ideogram 4.6): "  # magiclora.MAGIC_CHOICE: an entry of Ideogram 4.6's magic-prompt LoRA
+OLD_MAGIC_CHOICE = "Magic Prompt (Ideogram 4): "  # magiclora.OLD_CHOICE: the same before version 1.0.0
 
 # Advanced > Cut-off: which candidates the writer samples from. Top p: the 20 likeliest words, cut where they reach
 # Top p (the trained way). Min p: every word at least Min p times as likely as the likeliest, at temperature 1.
@@ -53,6 +55,9 @@ AFTER_WRITING_CHOICES = {"Stays on the GPU until Forge needs the memory": "keep"
 def register_settings():
     section = ("prompt_expansion", TITLE)
     options = {name: shared.OptionInfo(True, label).info(info) for name, (label, info) in SPEED_OPTIONS.items()}
+    options[head_fetch.SETTING] = shared.OptionInfo(True, head_fetch.SETTING_LABEL).info(
+        "each once, from Hugging Face: Ideogram 4.6's magic-prompt LoRA, and the output head of a text encoder file saved without one; off: nothing is downloaded, and the README says which files to get by hand"
+    )
     options[AFTER_WRITING] = shared.OptionInfo(next(iter(AFTER_WRITING_CHOICES)), "When the prompts are written, a writer model of its own", gr.Radio, {"choices": tuple(AFTER_WRITING_CHOICES)}).info(
         "moving it out at once leaves the whole GPU to the image model; the checkpoint's own text encoder is never moved, it is needed right after"
     )
@@ -116,7 +121,7 @@ def writer_files() -> tuple[dict, list]:
 
 
 def magic_files() -> tuple[dict, list]:
-    """({name in the list: MagicFile} of Ideogram's Magic Prompt LoRAs in Forge's LoRA folders, the ones that cannot
+    """({name in the list: MagicFile} of Ideogram 4.6's magic-prompt LoRAs in Forge's LoRA folders, the ones that cannot
     be used). Reads file headers only, each file once."""
     try:
         from lib_prompt_expansion import magiclora
@@ -126,18 +131,50 @@ def magic_files() -> tuple[dict, list]:
         return {}, []
 
 
+def download_entry(magic: dict) -> list:
+    """The entry that downloads Ideogram 4.6's magic-prompt LoRA on first use, when it is offered (magicfetch.offer)."""
+    try:
+        from modules import sd_models
+
+        offered = magicfetch.offer(magic, sd_models.model_data.sd_model)
+    except Exception:  # noqa: BLE001 - a list is not worth an error in the panel
+        return []
+    return [offered] if offered else []
+
+
 def writer_names() -> list:
-    """The writer list: the checkpoint's text encoder, Magic Prompt with each LoRA found, then the writer files."""
-    return [OWN_ENCODER, *magic_files()[0], *writer_files()[0]]
+    """The writer list: the checkpoint's text encoder, Magic Prompt with each LoRA found (or the entry that downloads
+    it), then the writer files."""
+    magic = magic_files()[0]
+    return [OWN_ENCODER, *magic, *download_entry(magic), *writer_files()[0]]
 
 
 def is_magic(name) -> bool:
-    return bool(name) and str(name).startswith(MAGIC_CHOICE)
+    return bool(name) and str(name).startswith((MAGIC_CHOICE, OLD_MAGIC_CHOICE))
+
+
+def resolve(name, magic: dict = None):
+    """The entry a writer name stands for now: an entry named before version 1.0.0 under its present name, and the
+    download entry, once its file is on disk, as the entry of that file."""
+    if not name:
+        return name
+    name = str(name)
+    if name.startswith(OLD_MAGIC_CHOICE):
+        name = MAGIC_CHOICE + name[len(OLD_MAGIC_CHOICE) :]
+    if magicfetch.is_choice(name):
+        try:
+            found = magicfetch.downloaded(magic_files()[0] if magic is None else magic)
+        except Exception:  # noqa: BLE001 - the entry as it is
+            found = None
+        return found or name
+    return name
 
 
 def remembered_writer(names: list) -> str:
     """The writer to open with: the one chosen last time if it is still offered, else the checkpoint's text encoder."""
     last = getattr(shared.opts, LAST_WRITER, "")
+    if last and last not in names:
+        last = resolve(last)
     return last if last in names else OWN_ENCODER
 
 
@@ -149,8 +186,10 @@ def status_line(writer=None) -> str:
     magic, magic_refused = magic_files()
     passed_over = "".join(f" *Not offered as a writer: {found.name}, {found.brief}.*" for found in refused)
     passed_over += "".join(f" *Not offered for Magic Prompt: {found.name}, {found.brief}.*" for found in magic_refused)
-    chosen = remembered_writer([*magic, *files]) if writer is None else writer
+    chosen = remembered_writer([*magic, *download_entry(magic), *files]) if writer is None else resolve(writer, magic)
     model = sd_models.model_data.sd_model
+    if magicfetch.is_choice(chosen):
+        return magicfetch.status() + magic_prompt.HIDDEN + passed_over
     if chosen in magic:
         return magic_prompt.status(model, magic[chosen])[1] + passed_over
     if is_magic(chosen):
@@ -160,7 +199,7 @@ def status_line(writer=None) -> str:
         return status(None, path)[1] + passed_over
     if model is None or type(model).__name__ == "FakeInitialModel":
         return "No checkpoint is loaded yet. The text encoder is checked when you generate." + passed_over
-    hint = magic_prompt.HINT if getattr(model, "is_ideogram4", False) and not magic else ""
+    hint = magic_prompt.hint() if getattr(model, "is_ideogram4", False) and not magic else ""
     return status(model)[1] + pruna_hint() + hint + passed_over
 
 
@@ -228,11 +267,13 @@ class PromptExpansionScript(scripts.Script):
         with InputAccordion(False, label=TITLE, elem_id=self.elem_id("enable")) as enabled:
             # read again at every page load, like the writer below it: the line speaks of the writer that is chosen
             state_text = gr.Markdown(value=status_line, elem_id=self.elem_id("status"))
+            # while Ideogram 4.6's magic-prompt LoRA downloads, the line is read again every few seconds
+            ticker = gr.Timer(3.0, active=False) if hasattr(gr, "Timer") else None
             # refresh sits by the writer: it reloads the writer list and the presets, and checks the loaded checkpoint
             with gr.Row():
                 writer = gr.Dropdown(
                     label="Writer",
-                    info="What writes the expansion: the text encoder of the loaded checkpoint; with an Ideogram 4 checkpoint, Magic Prompt (Ideogram's LoRA from a LoRA folder, writing Ideogram 4's JSON caption); or any file of the text encoder folders that can write (Qwen3, Qwen3-VL, Qwen3.5, Molmo2), loaded as a model of its own; that works with every checkpoint",
+                    info="What writes the expansion: the text encoder of the loaded checkpoint; with an Ideogram checkpoint, Magic Prompt (Ideogram 4.6's magic-prompt LoRA from a LoRA folder, or downloaded on first use; it writes Ideogram's JSON caption, for text to image only); or any file of the text encoder folders that can write (Qwen3, Qwen3-VL, Qwen3.5, Molmo2), loaded as a model of its own; that works with every checkpoint",
                     choices=writers,
                     value=lambda: remembered_writer(writers),
                     elem_id=self.elem_id("writer"),
@@ -342,24 +383,42 @@ class PromptExpansionScript(scripts.Script):
             return [warm, gr.update(visible=not magic and not by_min_p), gr.update(visible=by_min_p)]
 
         def panel(name, cut):
-            return [status_line(name), *(gr.update(visible=not is_magic(name)) for _ in unused), *sampling_updates(name, cut)]
+            timer = [gr.update(active=magicfetch.running())] if ticker is not None else []
+            return [status_line(name), *(gr.update(visible=not is_magic(name)) for _ in unused), *sampling_updates(name, cut), *timer]
 
         def reload(current, writing, cut):
             head_fetch.forget_failures()  # a download that failed is tried again by the next job
+            magicfetch.forget()
             fresh = [item.name for item in preset_files.load()]
             offered = writer_names()
+            writing = resolve(writing)
             writing = writing if writing in offered else OWN_ENCODER
             return [gr.update(choices=fresh, value=current if current in fresh else (fresh[0] if fresh else None)), gr.update(choices=offered, value=writing), *panel(writing, cut)]
 
         def pick_writer(name, cut):
             remember(LAST_WRITER, name)
+            if magicfetch.is_choice(name):
+                magicfetch.start()  # choosing the entry starts the download; the line shows its progress
             return panel(name, cut)
+
+        def tick(name):
+            """While the download runs: the line again. When it is over: the list again, with the downloaded file chosen."""
+            if magicfetch.running():
+                return status_line(name), gr.skip(), gr.update(active=True)
+            offered = writer_names()
+            now = resolve(name)
+            if now != name and now in offered:
+                remember(LAST_WRITER, now)
+                return status_line(now), gr.update(choices=offered, value=now), gr.update(active=False)
+            return status_line(name), gr.skip(), gr.update(active=False)
 
         def pick_cutoff(cut, name):
             """Min p is meant for temperature 1; going back to Top p brings back the usual 0.6."""
             return sampling_updates(name, cut, TEMPERATURE.get(cut))
 
-        panel_boxes = [state_text, *unused, *sampling_boxes]
+        panel_boxes = [state_text, *unused, *sampling_boxes, *([ticker] if ticker is not None else [])]
+        if ticker is not None:
+            ticker.tick(fn=tick, inputs=[writer], outputs=[state_text, writer, ticker], show_progress=False)
         preset.change(fn=pick, inputs=[preset], outputs=[instruction, begin], show_progress=False)
         writer.change(fn=pick_writer, inputs=[writer, cutoff], outputs=panel_boxes, show_progress=False)
         refresh.click(fn=reload, inputs=[preset, writer, cutoff], outputs=[preset, writer, *panel_boxes], show_progress=False)
@@ -387,7 +446,44 @@ class PromptExpansionScript(scripts.Script):
         except Exception:  # noqa: BLE001 - a warning is not worth an error
             return
         for name in names:
-            print(f"[{TITLE}] <lora:{name}> is Ideogram's Magic Prompt LoRA, not a LoRA for the image model; as a tag Forge either ignores it or applies it to the text encoder for the whole job. Remove the tag and choose it as the Writer instead.")
+            print(f"[{TITLE}] <lora:{name}> is Ideogram 4.6's magic-prompt LoRA, not a LoRA for the image model; as a tag Forge either ignores it or applies it to the text encoder for the whole job. Remove the tag and choose it as the Writer instead.")
+
+    @staticmethod
+    def magic_file(p, writer) -> str:
+        """The magic-prompt LoRA file of a job whose writer is Magic Prompt, or "" (then the prompts are used as typed,
+        and the console says why). The download entry starts the download, and the job goes on as typed until the
+        file is complete (it says so once); the first job after the download uses it."""
+        usable = magic_files()[0]
+        name = resolve(writer, usable)
+        found = usable.get(name)
+        if found is not None:
+            path = found.path
+        elif magicfetch.is_choice(name):
+            model = getattr(p, "sd_model", None)
+            if not getattr(model, "is_ideogram4", False):
+                print(f"[{TITLE}] Magic Prompt runs only with an Ideogram 4 checkpoint; the prompts are used as typed.")
+                return ""
+            edit = magic_prompt.edit_request(p)
+            if edit:
+                print(f"[{TITLE}] {edit[0].upper()}{edit[1:]}, and Magic Prompt writes captions for text to image only; the prompts are used as typed.")
+                return ""
+            path, note = magicfetch.for_job()
+            if note:
+                print(f"[{TITLE}] {note}")
+            if not path:
+                return ""
+        else:
+            shown = name[len(MAGIC_CHOICE) :] if name.startswith(MAGIC_CHOICE) else name
+            print(f"[{TITLE}] {shown} is not in the LoRA folders any more; the prompts are used as typed. Choose another writer in the panel.")
+            return ""
+        if magicfetch.head_record() is not None and magic_prompt.missing_head(getattr(p, "sd_model", None), path):
+            from lib_prompt_expansion.headfile import loaded_files
+
+            note = magicfetch.head_for_job(loaded_files())
+            if note:
+                print(f"[{TITLE}] {note}")
+            return ""
+        return path
 
     def scripts_after_me(self, p) -> set[str]:
         """Names ("Class@file.py") of the scripts whose process step runs after this one."""
@@ -405,11 +501,9 @@ class PromptExpansionScript(scripts.Script):
         instruction = (instruction or "").strip()
         writer_file, magic_lora = "", ""
         if is_magic(writer):
-            found = magic_files()[0].get(writer)
-            if found is None:
-                print(f"[{TITLE}] {writer[len(MAGIC_CHOICE):]} is not in the LoRA folders any more; the prompts are used as typed. Choose another writer in the panel.")
+            magic_lora = self.magic_file(p, writer)
+            if not magic_lora:
                 return
-            magic_lora = found.path
         elif not instruction:
             print(f"[{TITLE}] The expansion prompt is empty; the prompts are used as typed.")
             return

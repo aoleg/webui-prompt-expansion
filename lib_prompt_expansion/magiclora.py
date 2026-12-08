@@ -5,6 +5,11 @@ image model loads anyway, that turns a short request into that caption: Ideogram
 are Ideogram's, under the Ideogram 4.6 Non-Commercial licence; this extension ships none of them and reads the user's
 copy (put into a LoRA folder by hand, or downloaded on first use by magicfetch.py).
 
+The system prompts the LoRA was trained with are Ideogram's too. Their text comes with the extension, as ComfyUI
+publishes it under the GPL-3.0 (ideogram/system_prompts.json, see NOTICE). They are used when the LoRA file brings
+none: a single file, such as the one of Ideogram's ComfyUI release, carries only the tensors. Prompts in the file's
+metadata or in a system_prompts.json beside it come first. The trained sampling values are the constants in TRAINED.
+
 Two forms are read:
 - Ideogram's adapter folder as shipped: `adapter_model.safetensors` (PEFT, fp32) with `adapter_config.json`,
   `system_prompts.json` and `generation_config.json` beside it;
@@ -38,6 +43,8 @@ FORMAT = "ideogram4-magic-prompt-lora"  # the metadata marker of a converted fil
 FORMAT_VERSION = "1"
 CONVERTED_NAME = "ideogram4_magic_prompt_lora_fp16.safetensors"
 LABEL = "Ideogram 4.6's magic-prompt LoRA"
+BUNDLED = "bundled"  # MagicFile.prompts_from when the system prompts are the ones that come with the extension
+BUNDLED_PROMPTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ideogram", "system_prompts.json")
 
 LAYERS = 36
 # the adapted linears of one layer of Qwen3-VL 8B's language model: (out, in)
@@ -188,6 +195,18 @@ def _prompts_ok(prompts: Any) -> bool:
     return isinstance(prompts, dict) and all(isinstance(prompts.get(key), dict) and isinstance(prompts[key].get("text"), str) and prompts[key]["text"].strip() for key in SYSTEM_KEYS)
 
 
+_bundled: Optional[dict] = None
+
+
+def bundled_prompts() -> Optional[dict]:
+    """Ideogram's system prompts as they come with the extension (read once), or None when the file is missing."""
+    global _bundled
+    if _bundled is None:
+        document = _read_json(BUNDLED_PROMPTS)
+        _bundled = document if _prompts_ok(document) else {}
+    return _bundled or None
+
+
 def _beside(path: str, name: str, metadata: dict, key: str, accept=None) -> tuple[Optional[Any], str]:
     """A JSON document for the adapter: from the file's metadata, else the file of that name beside it, else (when
     `accept` is given) any JSON file beside it that `accept` takes. Returns (document, where it came from)."""
@@ -279,7 +298,9 @@ def describe(path: str, facts: dict, metadata_reader=None) -> MagicFile:
         return MagicFile(path, rank, problem=f"says nothing of its scale: no {ADAPTER_CONFIG} beside it, no alpha in its metadata or tensors", brief="a LoRA without its alpha")
     prompts, prompts_from = _beside(path, SYSTEM_PROMPTS, metadata, "system_prompts", accept=_prompts_ok)
     if not _prompts_ok(prompts):
-        return MagicFile(path, rank, alpha, problem=f"has no system prompts: its {SYSTEM_PROMPTS} is missing (the LoRA was trained with Ideogram's words and no others)", brief="a LoRA without its system prompts")
+        prompts, prompts_from = bundled_prompts(), BUNDLED
+    if not _prompts_ok(prompts):
+        return MagicFile(path, rank, alpha, problem=f"has no system prompts: its {SYSTEM_PROMPTS} is missing, and so is the extension's own copy (the LoRA was trained with Ideogram's words and no others)", brief="a LoRA without its system prompts")
     generation, sampling_from = _beside(path, GENERATION_CONFIG, metadata, "generation_config")
     sampling = dict(TRAINED)
     if isinstance(generation, dict):
@@ -486,6 +507,8 @@ def read(path: str, found: MagicFile) -> MagicLora:
             raise MagicLoraError(f"{found.name} has an alpha tensor for {len(alphas)} of its {len(pairs)} layers, or different alphas")
         scale = values.pop() / found.rank
     prompts, _ = _beside(path, SYSTEM_PROMPTS, _metadata(path), "system_prompts", accept=_prompts_ok)
+    if not _prompts_ok(prompts):
+        prompts = bundled_prompts()
     return MagicLora({place: (a, b) for place, (a, b) in pairs.items()}, scale, prompts, found.sampling, path=str(path), rank=found.rank)
 
 

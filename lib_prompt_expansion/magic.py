@@ -123,10 +123,11 @@ def status(sd_model, found, loaded=None, library=None) -> tuple[bool, str]:
     head = getattr(adapter, "head_file", None)
     head = f" Output head from {os.path.basename(head)}." if head and os.path.dirname(os.path.abspath(head)) == os.path.dirname(os.path.abspath(found.path)) else ""
     sampling = "" if found.sampling_from else f" (no {magiclora.GENERATION_CONFIG} found: the trained values)"
+    prompts = " The file brings no system prompts, so Ideogram's, which come with the extension, are used." if found.prompts_from == magiclora.BUNDLED else ""
     return True, (
         f"Writer: {adapter.label}, this checkpoint's text encoder, with {magiclora.LABEL} ({found.name}).{head} "
         "It writes the JSON caption Ideogram 4 reads, in two steps, for text to image (with an img2img or ImageStitch picture that makes an edit, the prompts are used as typed). "
-        f"The LoRA's own sampling is used{sampling}; with Min p chosen under Advanced, the first step uses Min p and the Temperature beside it. Variety applies to the first step."
+        f"The LoRA's own sampling is used{sampling}; with Min p chosen under Advanced, the first step uses Min p and the Temperature beside it. Variety applies to the first step.{prompts}"
     ) + HIDDEN
 
 

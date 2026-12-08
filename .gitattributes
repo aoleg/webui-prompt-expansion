@@ -1,0 +1,2 @@
+# Ideogram's system prompts, kept byte for byte (see NOTICE)
+lib_prompt_expansion/ideogram/system_prompts.json -text

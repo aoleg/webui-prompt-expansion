@@ -1,0 +1,20 @@
+Prompt Expansion for Forge Neo
+Copyright (C) 2026 aoleg
+
+This extension is licensed under the GNU General Public License v3.0 (see LICENSE).
+
+lib_prompt_expansion/ideogram/system_prompts.json holds the three system prompts that Ideogram 4.6's magic-prompt LoRA
+was trained with. The prompts are Ideogram's. Their text is taken, unchanged, from ComfyUI
+(https://github.com/Comfy-Org/ComfyUI, comfy_extras/nodes_ideogram4.py at commit
+7f20a415bf002e077efb04698fe8e49bf610a01c), which publishes them under the GNU General Public License v3.0, the licence
+of this extension. The extension uses them when a magic-prompt LoRA file brings no system prompts of its own.
+
+The Magic Prompt code (lib_prompt_expansion/magic.py, magiclora.py and jsoncaption.py) follows Ideogram 4.6's
+inference code (https://github.com/ideogram-oss/ideogram4.6: src/ideogram4/lora_magic_prompt.py and
+caption_verifier.py), Copyright Ideogram, Inc., licensed under the Apache License, Version 2.0 (see LICENSE-APACHE).
+
+The weights of the magic-prompt LoRA are not part of this extension. They are Ideogram's, under the Ideogram 4.6
+Non-Commercial licence
+(https://huggingface.co/ideogram-ai/Ideogram-4.6-dev/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL).
+
+This is an unofficial community project, not affiliated with, sponsored by or endorsed by Ideogram.

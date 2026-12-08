@@ -10,8 +10,8 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Optional
 
-from . import molmo, writers
-from .fetch import HeadDownload, existing, failure
+from . import fetch, molmo, writers
+from .fetch import HeadDownload, existing
 from .generator import UnsupportedEncoder
 from .headfile import find_head, library_files, loaded_files
 
@@ -428,8 +428,10 @@ OWN_MODEL_NOTE = "a model of its own: it is loaded for the writing, next to the 
 
 def _own_head(download: HeadDownload) -> str:
     """For the status line: what will happen about a head that can be downloaded."""
-    if failure(download) is not None:
-        return f"Its own head could not be downloaded ({failure(download)}); the console says how to get it by hand, and the refresh button lets the next job try again."
+    if not fetch.allowed():
+        return f"Its own head ({download.describe()}, {download.gigabytes()}) is not downloaded: {fetch.OFF}. Put it into a text encoder folder by hand."
+    if fetch.failure(download) is not None:
+        return f"Its own head could not be downloaded ({fetch.failure(download)}); the console says how to get it by hand, and the refresh button lets the next job try again."
     return f"Its own head ({download.describe()}, {download.gigabytes()}) is downloaded when you first generate with this panel on."
 
 
@@ -450,7 +452,7 @@ def file_status(path: str, library: Optional[Iterable[str]] = None) -> tuple[boo
     if head_file is None:
         if spec.head_download is None:
             return False, f"Not available: {name} is a {family.label} without its output head, and no other text encoder file holds one of its size."
-        ready = failure(spec.head_download) is None
+        ready = fetch.unavailable(spec.head_download) is None
         return ready, f"{line if ready else f'Not available: {found.label}, from {name}.'} Its file has no output head. {_own_head(spec.head_download)}"
     if borrowed:
         line += f" Its file has no output head; the one in {os.path.basename(head_file)} is used."
@@ -476,7 +478,7 @@ def status(sd_model, writer_file: Optional[str] = None) -> tuple[bool, str]:
                 borrowed += " " + _own_head(adapter.head_download)
         return True, f"Writer: {adapter.label} (this checkpoint's text encoder).{borrowed}"
     except HeadMissing as reason:
-        ready = failure(reason.download) is None
+        ready = fetch.unavailable(reason.download) is None
         return ready, f"{'Writer' if ready else 'Not available for this checkpoint'}: {reason.label} (this checkpoint's text encoder). Its file has no output head. {_own_head(reason.download)}"
     except UnsupportedEncoder as reason:
         own, problem = loaded_writer_file()

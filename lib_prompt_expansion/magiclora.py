@@ -74,6 +74,10 @@ _PAIR = re.compile(r"(?:^|[._])layers[._](\d+)[._](self_attn|mlp)[._](q_proj|k_p
 _ALPHA = re.compile(r"(?:^|[._])layers[._](\d+)[._](self_attn|mlp)[._](q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)[._]alpha$")
 _VISION = re.compile(r"(?:^|[._])(?:visual|vision_tower|vision_model)[._]")
 _DOWN = {"lora_A": "A", "lora_down": "A", "lora_B": "B", "lora_up": "B"}
+# the vision tower's tensors, by their module path below `visual` (dotted names only, as PEFT and ComfyUI write them):
+# blocks.N.attn.qkv, blocks.N.attn.proj, blocks.N.mlp.linear_fc1/2, merger.linear_fc1/2, deepstack_merger_list.N.linear_fc1/2
+_VISION_PAIR = re.compile(r"(?:^|\.)visual\.([\w.]+?)\.(lora_A|lora_B|lora_down|lora_up)(?:\.default)?\.weight$")
+_VISION_ALPHA = re.compile(r"(?:^|\.)visual\.([\w.]+?)\.alpha$")
 
 
 class MagicLoraError(Exception):
@@ -413,9 +417,11 @@ def beside_heads(path: str, vocab: int = 151936, hidden: int = 4096) -> list[str
 class MagicLora:
     """The language-model part of the LoRA in memory (fp16 on the CPU), with its system prompts and sampling."""
 
-    def __init__(self, pairs: dict, scale: float, prompts: dict, sampling: Optional[dict] = None, path: str = "", rank: int = 0):
+    def __init__(self, pairs: dict, scale: float, prompts: dict, sampling: Optional[dict] = None, path: str = "", rank: int = 0, vision: Optional[dict] = None, vision_scale: Optional[float] = None):
         self.pairs = pairs  # (layer, part) -> (A [r, in], B [out, r]), fp16 on the CPU
         self.scale = float(scale)
+        self.vision = dict(vision or {})  # module path below `visual` -> (A, B), fp16 on the CPU; empty: none in the file
+        self.vision_scale = float(scale if vision_scale is None else vision_scale)
         self.prompts = prompts
         self.sampling = dict(sampling or TRAINED)
         self.path = path
@@ -448,6 +454,13 @@ class MagicLora:
         side = SidePath(stack, self.pairs, self.scale, torch.device(device), dtype)
         side.on()
         return side
+
+    def vision_on(self, visual) -> "VisionPath":
+        """Add the LoRA's vision part to the encoder's vision tower while pictures are encoded. Call off() on the
+        result. Raises MagicLoraError when a tensor names a layer the tower does not have, or does not fit it."""
+        path = VisionPath(visual, self.vision, self.vision_scale)
+        path.on()
+        return path
 
 
 _loaded: Optional[tuple] = None  # ((path, time, size), MagicLora): the one LoRA kept in memory
@@ -491,12 +504,18 @@ def read(path: str, found: MagicFile) -> MagicLora:
 
     pairs: dict[tuple, list] = {}
     alphas: dict[tuple, float] = {}
+    vision: dict[str, list] = {}
+    vision_alphas: dict[str, float] = {}
     with safe_open(path, framework="pt", device="cpu") as handle:
         for key in handle.keys():
             where = _key_of(key)
             if where is not None:
                 layer, part, side = where
                 pairs.setdefault((layer, part), [None, None])[0 if side == "A" else 1] = handle.get_tensor(key).to(torch.float16)
+            elif (seen := _VISION_PAIR.search(key)) is not None:
+                vision.setdefault(seen.group(1), [None, None])[0 if _DOWN[seen.group(2)] == "A" else 1] = handle.get_tensor(key).to(torch.float16)
+            elif (seen := _VISION_ALPHA.search(key)) is not None:
+                vision_alphas[seen.group(1)] = float(handle.get_tensor(key).float().reshape(-1)[0])
             elif found.alpha is None and (place := _alpha_of(key)) is not None:
                 alphas[place] = float(handle.get_tensor(key).float().reshape(-1)[0])
     if found.alpha is not None:
@@ -509,7 +528,16 @@ def read(path: str, found: MagicFile) -> MagicLora:
     prompts, _ = _beside(path, SYSTEM_PROMPTS, _metadata(path), "system_prompts", accept=_prompts_ok)
     if not _prompts_ok(prompts):
         prompts = bundled_prompts()
-    return MagicLora({place: (a, b) for place, (a, b) in pairs.items()}, scale, prompts, found.sampling, path=str(path), rank=found.rank)
+    # the vision part: only whole pairs; one scale, from the configuration or the vision tower's own alpha tensors
+    vision = {place: (a, b) for place, (a, b) in vision.items() if a is not None and b is not None}
+    vision_scale = scale
+    if vision and found.alpha is None:
+        values = set(vision_alphas.values())
+        if len(values) == 1 and set(vision_alphas) >= set(vision):
+            vision_scale = values.pop() / next(iter(vision.values()))[0].shape[0]
+        else:
+            vision = {}  # no scale to trust: the pictures are encoded without the LoRA (vision_note says so)
+    return MagicLora({place: (a, b) for place, (a, b) in pairs.items()}, scale, prompts, found.sampling, path=str(path), rank=found.rank, vision=vision, vision_scale=vision_scale)
 
 
 # --- the side path --------------------------------------------------------------------------------------------------
@@ -617,6 +645,72 @@ def _wrap(module, had, holder, first, last, stacked, low, high, bt):
             y.view(-1, y.shape[-1]).addmm_(h, bt)
             return y
         return y + (h @ bt).view(*y.shape[:-1], bt.shape[1]).to(y.dtype)
+
+    return forward
+
+
+class VisionPath:
+    """The LoRA's vision part on the vision tower, for the time pictures are encoded (once per writing session, so
+    the plain form: each adapted linear's forward plus scale * B(A x), computed in fp32). off() restores the forwards."""
+
+    def __init__(self, visual, pairs: dict, scale: float):
+        self.targets = []
+        for place, (a, b) in sorted(pairs.items()):
+            try:
+                module = visual.get_submodule(place)
+            except AttributeError as problem:
+                raise MagicLoraError(f"the LoRA adapts the vision tower's {place}, which this encoder does not have") from problem
+            out_features, in_features = _features(module)
+            if (out_features, in_features) != (b.shape[0], a.shape[1]):
+                raise MagicLoraError(f"the LoRA does not fit this encoder's vision tower: {place} is {out_features} x {in_features}, the LoRA's {b.shape[0]} x {a.shape[1]}")
+            self.targets.append((module, a, b))
+        self.scale = float(scale)
+        self.saved: Optional[list] = None
+
+    def on(self):
+        if self.saved is not None:
+            return
+        self.saved = []
+        try:
+            for module, a, b in self.targets:
+                had = module.__dict__.get("forward")
+                module.forward = _vision_wrap(module, had, a, b, self.scale)
+                self.saved.append((module, had))
+        except BaseException:
+            self.off()
+            raise
+
+    def off(self):
+        for module, had in reversed(self.saved or []):
+            if had is None:
+                module.__dict__.pop("forward", None)
+            else:
+                module.forward = had
+        self.saved = None
+
+    def __enter__(self):
+        self.on()
+        return self
+
+    def __exit__(self, *_):
+        self.off()
+        return False
+
+
+def _vision_wrap(module, had, a, b, scale):
+    import torch
+
+    inner = had if had is not None else (lambda x, *args, **kwargs: type(module).forward(module, x, *args, **kwargs))
+    held: dict = {}
+
+    def forward(x, *args, **kwargs):
+        y = inner(x, *args, **kwargs)
+        if held.get("device") != x.device:
+            held["a"] = a.to(device=x.device, dtype=torch.float32)
+            held["b"] = (b.to(device=x.device, dtype=torch.float32) * scale)
+            held["device"] = x.device
+        delta = torch.nn.functional.linear(torch.nn.functional.linear(x.float(), held["a"]), held["b"])
+        return (y.float() + delta).to(y.dtype)
 
     return forward
 

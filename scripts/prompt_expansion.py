@@ -273,7 +273,7 @@ class PromptExpansionScript(scripts.Script):
             with gr.Row():
                 writer = gr.Dropdown(
                     label="Writer",
-                    info="What writes the expansion: the text encoder of the loaded checkpoint; with an Ideogram checkpoint, Magic Prompt (Ideogram 4.6's magic-prompt LoRA from a LoRA folder, or downloaded on first use; it writes Ideogram's JSON caption, for text to image only); or any file of the text encoder folders that can write (Qwen3, Qwen3-VL, Qwen3.5, Molmo2), loaded as a model of its own; that works with every checkpoint",
+                    info="What writes the expansion: the text encoder of the loaded checkpoint; with an Ideogram checkpoint, Magic Prompt (Ideogram 4.6's magic-prompt LoRA from a LoRA folder, or downloaded on first use; it writes Ideogram's JSON caption, and for an edit on Ideogram 4.6 dev the edit instruction from the pictures); or any file of the text encoder folders that can write (Qwen3, Qwen3-VL, Qwen3.5, Molmo2), loaded as a model of its own; that works with every checkpoint",
                     choices=writers,
                     value=lambda: remembered_writer(writers),
                     elem_id=self.elem_id("writer"),
@@ -462,10 +462,6 @@ class PromptExpansionScript(scripts.Script):
             model = getattr(p, "sd_model", None)
             if not getattr(model, "is_ideogram4", False):
                 print(f"[{TITLE}] Magic Prompt runs only with an Ideogram 4 checkpoint; the prompts are used as typed.")
-                return ""
-            edit = magic_prompt.edit_request(p)
-            if edit:
-                print(f"[{TITLE}] {edit[0].upper()}{edit[1:]}, and Magic Prompt writes captions for text to image only; the prompts are used as typed.")
                 return ""
             path, note = magicfetch.for_job()
             if note:

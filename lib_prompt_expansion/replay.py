@@ -152,9 +152,10 @@ class Step:
         self.agreement = None
 
     def rope_table(self, dim: int, dims, interleaved: bool) -> torch.Tensor:
-        """The rotation of every position the cache can hold; a step picks its own row through the index tensor."""
+        """The rotation of every place the cache can hold; a step picks its own row through the index tensor. After a
+        request with pictures a place's position is the place plus the decoder's (negative) shift."""
         decoder, config = self.decoder, self.decoder.config
-        ids = torch.arange(decoder.capacity, device=decoder.device).unsqueeze(0)
+        ids = (torch.arange(decoder.capacity, device=decoder.device) + int(getattr(decoder, "rope_shift", 0))).unsqueeze(0)
         table = forge_llama.rope_matrix(forge_llama.precompute_freqs_cis(dim, ids, config.rope_theta, config.rope_scale, dims, interleaved_mrope=interleaved, device=decoder.device))
         if not torch.is_tensor(table) or table.ndim < 4 or table.shape[2] != decoder.capacity:
             raise Unsuited("the rotary table has an unexpected layout")

@@ -90,6 +90,7 @@ class Decoder:
         self.capacity = capacity
         self.rows = rows
         self.length = 0
+        self.rope_shift = 0  # added to a token's place for its position: negative after pictures (vision.positions)
 
         shape = (rows, self.config.num_key_value_heads, capacity, self.config.head_dim)
         # zeros, not empty: a replayed step attends over the whole cache behind a mask, and a hidden entry must
@@ -105,8 +106,12 @@ class Decoder:
             for row, pad in enumerate(pads):
                 self.key_mask[row, :, :, :pad] = self.low
 
-    def feed_rows(self, tokens: list[list[int]]) -> torch.Tensor:
+    def feed_rows(self, tokens: list[list[int]], pictures=None) -> torch.Tensor:
         """Run one equal-length list of tokens per row after everything fed before.
+
+        pictures: a vision.Prefill for a request with pictures, fed as the whole request in one call: the picture
+        tokens' embeddings are replaced, the deepstack features added after the first layers, and the positions are
+        Qwen3-VL's three-part ones; every later call is shifted by the Prefill's shift.
 
         Returns the normalised hidden state of each row's last token, shape (rows, hidden).
         """
@@ -120,10 +125,18 @@ class Decoder:
 
         config = self.config
         x = self.embed(torch.tensor(tokens, device=self.device, dtype=torch.long)).to(self.dtype)
+        if pictures is not None:
+            if past != 0 or pictures.positions.shape[-1] != count:
+                raise ValueError("a request with pictures is fed whole, as the first call")
+            x = x.clone()
+            x[:, pictures.index] = pictures.embeds.to(device=x.device, dtype=x.dtype)
         if getattr(self.stack, "normalize_in", False):
             x = x * (config.hidden_size**0.5)
 
-        position_ids = torch.arange(past, past + count, device=x.device).unsqueeze(0)
+        if pictures is not None:
+            position_ids = pictures.positions.to(x.device)
+        else:
+            position_ids = torch.arange(past + self.rope_shift, past + self.rope_shift + count, device=x.device).unsqueeze(0)
         freqs_cis = forge_llama.precompute_freqs_cis(config.head_dim, position_ids, config.rope_theta, config.rope_scale, config.rope_dims, interleaved_mrope=getattr(config, "interleaved_mrope", False), device=x.device)
         # Forge builds the rotation matrix from these in every layer; built once here it is passed through as it is.
         # Same numbers, 14 % less time per token on Qwen3-4B.
@@ -137,10 +150,15 @@ class Decoder:
             keys = self.key_mask[:, :, :, : past + count].expand(self.rows, 1, count, past + count)
             mask = keys if mask is None else keys + mask
 
+        deepstack = pictures.deepstack if pictures is not None else ()
         for index, layer in enumerate(self.stack.layers):
             x, self.cache[index] = layer(x=x, attention_mask=mask, freqs_cis=freqs_cis, optimized_attention=forge_llama.attention_function, past_key_value=self.cache[index])
+            if index < len(deepstack):
+                x[:, pictures.index] = x[:, pictures.index] + deepstack[index].to(x)
 
         self.length = past + count
+        if pictures is not None:
+            self.rope_shift = int(pictures.shift)
         if self.stack.norm is not None:
             x = self.stack.norm(x)
         return x[:, -1]
@@ -245,6 +263,7 @@ def generate_batch(
     min_new_tokens: int = 0,
     replay: bool = True,
     variety=None,
+    pictures=None,
 ) -> list[Generation]:
     """Continue every prompt, all in one pass. Row i is sampled with seeds[i].
 
@@ -258,6 +277,9 @@ def generate_batch(
     is not possible the decoder writes token by token, as it does with replay off.
 
     variety: a variety.PassVariety, to steer the rows away from what their siblings wrote (sampling.BatchSampler).
+
+    pictures: a vision.Prefill, for requests with pictures (Magic Prompt's edit call). Every row must then have the
+    same length and the same pictures in the same places: they share the Prefill.
     """
     rows = len(prompts)
     if len(seeds) != rows:
@@ -272,6 +294,8 @@ def generate_batch(
 
     width = max(len(prompt) for prompt in prompts)
     pads = [width - len(prompt) for prompt in prompts]
+    if pictures is not None and any(pads):
+        raise ValueError("rows with pictures must have the same length")
     decoder = open_decoder(transformer, capacity=width + max_new_tokens, dtype=dtype, rows=rows, pads=pads)
     sampler = BatchSampler(sampling, seeds, getattr(head, "vocab_size", None) or decoder.config.vocab_size, decoder.device, variety=variety, prompts=[list(prompt) for prompt in prompts])
     stops = set(stop_ids)
@@ -281,7 +305,13 @@ def generate_batch(
     # decoder's own steps attend with the kernel the recorded step uses (replay.attention_backends), so that the
     # first replay is compared with a step that did the same arithmetic
     with streams_off(decoder), attention_backends():
-        logits = head(decoder.feed_rows([[pad_id] * pad + list(prompt) for pad, prompt in zip(pads, prompts)]))
+        request = [[pad_id] * pad + list(prompt) for pad, prompt in zip(pads, prompts)]
+        if pictures is not None:
+            if not isinstance(decoder, Decoder):
+                raise UnsupportedEncoder("this encoder's layer stack does not take pictures")
+            logits = head(decoder.feed_rows(request, pictures=pictures))
+        else:
+            logits = head(decoder.feed_rows(request))
         stepper = Stepper(decoder, head, enabled=replay)
         written = 0
         while True:

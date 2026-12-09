@@ -1,4 +1,6 @@
-"""The JSON answers of Ideogram's Magic Prompt: the brief of the first call, the caption of the second.
+"""The JSON answers of Ideogram's Magic Prompt: the brief of the first call, the caption of the second, and the
+instruction caption of an edit's one call (instruction(): its `target_canvas` dropped, the five instruction keys
+required and kept in order, each entry kept to its `type` and `desc`, as Ideogram's pipeline keeps them).
 
 What Ideogram 4 reads is a structured caption: one minified JSON object with `high_level_description`, an optional
 `style_description` and `compositional_deconstruction` (a `background` and a list of `elements`). An answer is taken
@@ -198,6 +200,43 @@ def caption(text: str) -> tuple[Optional[str], str]:
     if found:
         return None, "; ".join(found[:3])
     return dumps(data), ""
+
+
+INSTRUCTION_KEYS = ("high_level_instruction", "content_change_instructions", "content_that_stay_the_same", "style_change_instructions", "style_that_stay_the_same")
+ENTRY_KEYS = ("type", "desc")
+
+
+def instruction(text: str) -> tuple[Optional[str], str]:
+    """The edit call's answer as Ideogram 4.6 gets it, minified, or (None, why not).
+
+    The answer is {"target_canvas": "W:H", "instruction_caption": {...}}. As in Ideogram's pipeline the canvas is
+    dropped (the output size is Forge's), the instruction caption keeps its five keys in their order and each list
+    entry only its type and desc, and the result is {"instruction_caption": {...}}. What the pipeline's caption
+    verifier rejects is a failure here: a missing key, an instruction that is not a string, a list entry without a
+    string type and desc. An empty high-level instruction is a failure too."""
+    data, problem = parse_object(text)
+    if data is None:
+        return None, problem
+    found = data.get("instruction_caption")
+    if not isinstance(found, dict):
+        return None, "no instruction_caption"
+    missing = [key for key in INSTRUCTION_KEYS if key not in found]
+    if missing:
+        return None, f"the instruction caption has no {', '.join(missing)}"
+    if not isinstance(found["high_level_instruction"], str) or not found["high_level_instruction"].strip():
+        return None, "no high_level_instruction"
+    tidied: dict = {"high_level_instruction": found["high_level_instruction"]}
+    for key in INSTRUCTION_KEYS[1:]:
+        entries = found[key]
+        if not isinstance(entries, list):
+            return None, f"{key} is not a list"
+        kept = []
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict) or not all(isinstance(entry.get(name), str) for name in ENTRY_KEYS):
+                return None, f"{key} entry {index + 1} has no type and desc"
+            kept.append({name: entry[name] for name in ENTRY_KEYS})
+        tidied[key] = kept
+    return dumps({"instruction_caption": tidied}), ""
 
 
 def dumps(data: Any) -> str:

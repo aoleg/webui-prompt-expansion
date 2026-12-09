@@ -9,7 +9,7 @@ from backend import memory_management
 
 from . import int8kernel
 from .adapters import Adapter, plain
-from .generator import Head, execution_dtype, generate_batch
+from .generator import Head, encoder_device, execution_dtype, generate_batch
 from .sampling import SamplingOptions
 
 
@@ -52,6 +52,7 @@ class Writer:
         self._mode = None
         self._kernel: Optional[list] = None  # the layers switched to the int8 kernel; None = not decided yet
         self._side = None  # the LoRA's side path while it is on
+        self._seen: dict = {}  # vision.digest of a request's pictures -> what the vision tower made of them, this session
 
     def __enter__(self):
         # The whole session runs in inference mode, as Forge's own encode path does. Forge creates a model's
@@ -88,6 +89,7 @@ class Writer:
             if self.head is not None:
                 self.head.release()
                 self.head = None
+            self._seen = {}
             self._leave()
         return False
 
@@ -106,6 +108,7 @@ class Writer:
         stop_on_loop: bool = True,
         variety=None,
         groups: Optional[list] = None,
+        pictures: Optional[list] = None,
     ) -> list[Written]:
         """One answer per request, in passes of at most `rows_per_pass` requests. Request i is sampled with seeds[i].
 
@@ -124,6 +127,10 @@ class Writer:
         (in earlier passes, earlier calls with the same Siblings, and earlier rows of its own pass); groups: one
         group per request (requests of the same prompt share one); a group that is the request's text (as substitute
         and magic give it) also keeps that text's digits from being steered. Every text written here is added to it.
+
+        pictures: vision.Picture objects that every request shows before its text (Magic Prompt's edit call). They are
+        encoded once per session by the encoder's vision tower, with the LoRA's vision part on; rows of one pass then
+        have the same length (passes are made of requests of equal length), and starts and thinking are not used.
 
         on_progress(pass number, passes, tokens written in this pass) is called after every token step.
         After an interrupt the requests of later passes come back empty with finish "interrupted".
@@ -149,16 +156,39 @@ class Writer:
             # before any step is recorded (replay.py records the layers' forward as it is)
             device = next(adapter.transformer.parameters()).device
             self._side = self.lora.switch_on(adapter.transformer, device, execution_dtype(device))
-        passes = [range(start, min(start + rows_per_pass, len(users))) for start in range(0, len(users), rows_per_pass)]
-        written: list[Written] = []
+        laid_out = None
+        if pictures:
+            from . import vision
+
+            thinking, starts = False, None
+            laid_out = [vision.layout(adapter, systems[row], users[row], pictures) for row in range(len(users))]
+            seen = vision.digest(pictures)
+            if seen not in self._seen:
+                self._seen[seen] = vision.encode(adapter.transformer, pictures, self.lora)
+            encoded = self._seen[seen]
+            # a pass shares one Prefill: its rows have the same length (the pictures are the same, and come first)
+            by_length: dict[int, list[int]] = {}
+            for row, (ids, _) in enumerate(laid_out):
+                by_length.setdefault(len(ids), []).append(row)
+            passes = [rows[start : start + rows_per_pass] for rows in by_length.values() for start in range(0, len(rows), rows_per_pass)]
+        else:
+            passes = [list(range(start, min(start + rows_per_pass, len(users)))) for start in range(0, len(users), rows_per_pass)]
+        written: list[Optional[Written]] = [None] * len(users)
         stopped = False
         for number, rows in enumerate(passes, start=1):
             if stopped or (should_stop is not None and should_stop()):
                 stopped = True
-                written += [Written("", "", "interrupted", 0, 0.0) for _ in rows]
+                for row in rows:
+                    written[row] = Written("", "", "interrupted", 0, 0.0)
                 continue
             begun = ["" if thinking or starts is None else plain(starts[row]) for row in rows]
-            prompts = [adapter.encode(adapter.prompt(systems[row], users[row], thinking) + start) for row, start in zip(rows, begun)]
+            if laid_out is not None:
+                prompts = [laid_out[row][0] for row in rows]
+                device = encoder_device(adapter.transformer)
+                shown = vision.prefill(encoded, laid_out[rows[0]][1], len(prompts[0]), device, execution_dtype(device))
+            else:
+                prompts = [adapter.encode(adapter.prompt(systems[row], users[row], thinking) + start) for row, start in zip(rows, begun)]
+                shown = None
             steer = {}
             if steering:
                 from . import variety as siblings
@@ -182,15 +212,16 @@ class Writer:
                 replay=replay,
                 stop_on_loop=stop_on_loop,
                 **steer,
+                **({"pictures": shown} if shown is not None else {}),
             )
             seconds = time.perf_counter() - started
             if steering:
                 for row, result in zip(rows, results):
                     if result.finish != "interrupted":
                         variety.add(groups[row], result.marked)
-            for result, start in zip(results, begun):
+            for row, result, start in zip(rows, results, begun):
                 raw = start + adapter.decode(result.tokens)
-                written.append(Written(split_reasoning(raw, thinking), raw, result.finish, len(result.tokens), seconds, result.replayed))
+                written[row] = Written(split_reasoning(raw, thinking), raw, result.finish, len(result.tokens), seconds, result.replayed)
             stopped = any(result.finish == "interrupted" for result in results)
         return written
 

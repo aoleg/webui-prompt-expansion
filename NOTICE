@@ -15,6 +15,6 @@ caption_verifier.py), Copyright Ideogram, Inc., licensed under the Apache Licens
 
 The weights of the magic-prompt LoRA are not part of this extension. They are Ideogram's, under the Ideogram 4.6
 Non-Commercial licence
-(https://huggingface.co/ideogram-ai/Ideogram-4.6-dev/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL).
+(https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL).
 
 This is an unofficial community project, not affiliated with, sponsored by or endorsed by Ideogram.

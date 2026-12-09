@@ -21,17 +21,17 @@ from .fetch import FileDownload
 SUBFOLDER = "qwen3vl_8b"  # below Forge's LoRA folder
 LABEL = "Ideogram 4.6's magic-prompt LoRA"
 LICENCE = "Ideogram 4.6 Non-Commercial licence"
-LICENCE_URL = "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL"
+LICENCE_URL = "https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL"
 
-# The file to download. Empty until it is published; filled in, it is offered in the Writer list. Every field is
-# checked on release day against the published file: repository, file name, the commit (40 hex digits), the size in
-# bytes and the SHA-256 (64 hex digits).
+# The file to download, offered in the Writer list: Ideogram's ComfyUI release of the weights (a copy of
+# Comfy-Org/Ideogram-4.6 at 4570f36602b8ad9ab5bef7f151490bb97e7614f7). The repository is gated; an HF_TOKEN in Forge's
+# environment of an account that accepted its terms is sent. Emptied (repo=""), nothing is offered or downloaded.
 LORA = FileDownload(
-    repo="",
-    revision="",
-    filename="",
-    size=0,
-    sha256="",
+    repo="ideogram-ai/Ideogram-4.6-dev-Comfy",
+    revision="f4cb7fbaaf5284f451e78f5d0e0370dfc8add81a",
+    filename="loras/qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors",
+    size=840052936,
+    sha256="6619532aa6cd3ee869a5efeb7f808b35fbdf48c0e96e52bcba24fdcedf2670c0",
     licence=LICENCE,
     licence_url=LICENCE_URL,
     kind=fetch.LORA,

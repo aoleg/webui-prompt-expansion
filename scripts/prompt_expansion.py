@@ -9,7 +9,7 @@ from lib_prompt_expansion import fetch as head_fetch
 from lib_prompt_expansion import magic as magic_prompt
 from lib_prompt_expansion import magicfetch
 from lib_prompt_expansion import presets as preset_files
-from lib_prompt_expansion import substitute
+from lib_prompt_expansion import substitute, typedjson
 from lib_prompt_expansion.adapters import status
 from lib_prompt_expansion.sampling import SamplingOptions
 
@@ -490,7 +490,30 @@ class PromptExpansionScript(scripts.Script):
             return set()
         return {f"{type(script).__name__}@{os.path.basename(script.filename or '')}" for script in order[mine + 1 :]}
 
+    def before_process(self, p, *args):
+        # the prompts as typed, before Dynamic Prompts and the comment remover read a JSON prompt as their syntax
+        p.prompt_expansion_typed = typedjson.capture(p)
+
+    def keep_typed_json(self, p):
+        """Put back a prompt typed as a JSON object (typedjson.py), whether or not the expansion is on."""
+        typed = getattr(p, "prompt_expansion_typed", None)
+        if not typed or not any(typedjson.split_object(typed.get(name)) for name in ("prompt", "negative_prompt", "hr_prompt", "hr_negative_prompt")):
+            return
+        later = self.scripts_after_me(p)
+        if any(name.endswith("@dynamic_prompting.py") or name == "ScriptComments@comments.py" for name in later):
+            return  # they would read it again after this
+        try:
+            from modules.processing_scripts.comments import strip_comments
+
+            styles = shared.prompt_styles
+            notes = typedjson.restore(p, typed, styles.apply_styles_to_prompt, styles.apply_negative_styles_to_prompt, strip_comments)
+        except Exception as problem:  # noqa: BLE001 - a precaution must not stop the job
+            notes = [f"a JSON prompt could not be checked ({problem})"]
+        for note in notes:
+            print(f"[{TITLE}] {note[0].upper()}{note[1:]}.")
+
     def process(self, p, enabled=False, preset=None, instruction="", words=0, seed=-1, do_sample=True, temperature=0.6, top_p=0.8, max_tokens=512, rows=10, thinking=False, begin=False, encode_all=True, writer=None, variety=0.0, cutoff=TOP_P, min_p=0.05, *_):
+        self.keep_typed_json(p)
         if not enabled:
             return
         self.warn_tags(p)

@@ -1,6 +1,6 @@
 # Prompt Expansion for Forge Neo
 
-![Version 1.0.0](https://img.shields.io/badge/version-1.0.0-blue)
+![Version 1.1.0](https://img.shields.io/badge/version-1.1.0-blue)
 
 Newer image models work best with long, concrete prompts: every shop with a name on its sign, every bus with a route, the light coming from somewhere. This extension writes that prompt for you, and it uses the model you already have loaded to do it.
 
@@ -20,7 +20,7 @@ a bus stop on a rainy street at night, featuring a translucent yellow plastic sh
 
 ## What's New
 
-**Next release**
+**1.1.0**
 
 - [Magic Prompt](#ideogram-4-magic-prompt) for edits on Ideogram 4.6 dev. A job with an img2img picture or ImageStitch pictures, with Enable Reference on, is an edit: the writer now sees the reference pictures through the text encoder's own vision tower, with the LoRA's vision part, and writes Ideogram's edit instruction in one call, as Ideogram's pipeline does. Before, edit prompts were used as typed.
 - The infotext gives the number of pictures the writer saw (`Expansion pictures`).

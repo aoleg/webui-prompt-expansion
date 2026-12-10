@@ -19,8 +19,15 @@ prompt, and answers with a target canvas and an instruction caption; the image m
 (jsoncaption.instruction). vision.py prepares and encodes the pictures. The call follows the rules of the first call
 of text to image (Min p and Variety apply), is tried once more with another seed when it fails, and otherwise the
 prompt is used as typed.
+
+Weights: a caption has no place for them, so a phrase weighted above zero goes into the request as plain words. A
+phrase of weight zero or less (NegPiP's "less of this") is never shown to the writer. With the NegPiP extension on for
+the job it is put back after the caption as typed, where NegPiP reads weights (it takes a leading JSON object as data
+and the text after it as prompt); the encoder is causal, so the caption's own encoding is unchanged. With NegPiP off it
+is left out: Ideogram 4's text engine would read the weight syntax as words to draw.
 """
 
+import json
 import os
 import re
 from dataclasses import replace
@@ -60,6 +67,35 @@ def _referencing() -> bool:
 
 
 STITCH_TITLE = "ImageStitch Integrated"
+NEGPIP_TITLE = "NegPiP"  # the beginning of the NegPiP extension's panel title ("NegPiP (Krea 2 / MOSS-Image)")
+NEGATIVES_KEPT = "negative phrases kept out of the writing and put back after the caption, for NegPiP"
+NEGATIVES_DROPPED = "negative phrases left out: NegPiP is off, and Ideogram 4 would read them as words to draw"
+
+
+def _carries_weights(text: str) -> bool:
+    """Whether a prompt has weights where NegPiP reads them: after a leading JSON object, or anywhere without one."""
+    body = (text or "").strip()
+    if body.startswith("{"):
+        try:
+            body = body[json.JSONDecoder().raw_decode(body)[1] :]
+        except ValueError:
+            pass
+    return any(weight != 1.0 for _text, weight in prompt_weights.parse(body))
+
+
+def negpip_on(p) -> bool:
+    """Whether the NegPiP extension is enabled for this job (its first argument), read from its own arguments. A
+    negative weight after the caption acts only through it: Ideogram 4's own text engine reads weights as text."""
+    runner = getattr(p, "scripts", None)
+    for script in list(getattr(runner, "alwayson_scripts", None) or []):
+        try:
+            if type(script).__name__ != "NegPiP" and not str(script.title()).startswith(NEGPIP_TITLE):
+                continue
+            arguments = list(getattr(p, "script_args", None) or [])[script.args_from : script.args_to]
+        except Exception:  # noqa: BLE001 - a script that cannot say what it is is not NegPiP
+            continue
+        return bool(arguments) and arguments[0] is True
+    return False
 
 
 def stitched(p) -> list:
@@ -288,19 +324,28 @@ def expand(p, settings, state, adapter, comments_follow, writer_factory, report,
 
     requests: list[Optional[str]] = []
     tags_of: list[list] = []
-    weighted = False
+    negatives_of: list[str] = []  # per prompt: its phrases of weight zero or less, in weight syntax, for after the caption
+    weighted = withheld = False
+    negpip = negpip_on(p)
     for original in originals:
         text, tags = split_tags(original)
         if comments_follow:
             text = strip_comments(text)
+        negatives = ""
         if weights:
             stripped = prompt_weights.strip(text)
-            weighted = weighted or stripped.plain != text
+            weighted = weighted or bool(stripped.phrases)
+            withheld = withheld or bool(stripped.withheld)
+            if negpip:
+                negatives = " ".join(prompt_weights.wrap(phrase.text, phrase.weight, escape=stripped.explicit) for phrase in stripped.withheld)
             text = stripped.plain
         tags_of.append(tags)
+        negatives_of.append(negatives)
         requests.append(text if text and not jsoncaption.is_caption(text) else None)
     if weighted:
-        report.notes.append("weights are not put back into a caption")
+        report.notes.append("weights above zero are not put back into a caption")
+    if withheld:
+        report.notes.append(NEGATIVES_KEPT if negpip else NEGATIVES_DROPPED)
     if any(jsoncaption.is_caption(split_tags(original)[0]) for original in originals):
         report.notes.append("a prompt that already is a JSON caption is used as typed")
 
@@ -337,10 +382,12 @@ def expand(p, settings, state, adapter, comments_follow, writer_factory, report,
         _write(settings, state, adapter, lora, writer_factory, report, (brief_write, options, strength), ratio, brief_system, caption_system, requests, seeds, keys, todo, answers, remember, comments_follow, edit_call)
 
     expanded, used_seeds, sources = [], [], []
-    for original, key, seed, tags in zip(originals, keys, seeds, tags_of):
+    carried = False
+    for original, key, seed, tags, negatives in zip(originals, keys, seeds, tags_of, negatives_of):
         answer = answers.get(key) if key is not None else None
         if answer:
-            expanded.append(join_tags(answer, tags))
+            carried = carried or bool(negatives)
+            expanded.append(join_tags(f"{answer} {negatives}" if negatives else answer, tags))
             used_seeds.append(seed if sampled else None)
             sources.append(original)
             report.expanded += 1
@@ -354,7 +401,9 @@ def expand(p, settings, state, adapter, comments_follow, writer_factory, report,
 
     p.all_prompts = expanded
     p.main_prompt = expanded[0]
-    report.weighted = False  # a caption carries no weights
+    # a caption carries no weights of its own; the negative phrases after it do (NegPiP encodes those prompts itself)
+    # (and so may a prompt that was kept as typed, a pasted caption with its negative phrases among them)
+    report.weighted = carried or (weights and any(source is None and _carries_weights(split_tags(original)[0]) for original, source in zip(originals, sources)))
     hires = getattr(p, "all_hr_prompts", None)
     if hires and len(hires) == len(originals):
         p.all_hr_prompts = [new if old == original else old for old, original, new in zip(hires, originals, expanded)]

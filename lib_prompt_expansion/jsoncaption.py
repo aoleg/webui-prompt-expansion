@@ -244,12 +244,13 @@ def dumps(data: Any) -> str:
 
 
 def is_caption(text: str) -> bool:
-    """Whether a typed prompt already is a JSON object (left as typed: the LoRA would only rewrite it)."""
+    """Whether a typed prompt already is a JSON object (left as typed: the LoRA would only rewrite it), alone or with
+    text after it (a caption pasted back with the negative phrases Magic Prompt put after it, or NegPiP's own tail)."""
     body = (text or "").strip()
     if not body.startswith("{"):
         return False
     try:
-        return isinstance(json.loads(body), dict)
+        return isinstance(json.JSONDecoder().raw_decode(body)[0], dict)
     except ValueError:
         return False
 

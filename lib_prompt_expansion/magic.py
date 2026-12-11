@@ -67,7 +67,7 @@ def _referencing() -> bool:
 
 
 STITCH_TITLE = "ImageStitch Integrated"
-NEGPIP_TITLE = "NegPiP"  # the beginning of the NegPiP extension's panel title ("NegPiP (Krea 2 / MOSS-Image)")
+NEGPIP_TITLE = "NegPiP"  # the beginning of the NegPiP extension's panel title ("NegPiP (DiT)")
 NEGATIVES_KEPT = "negative phrases kept out of the writing and put back after the caption, for NegPiP"
 NEGATIVES_DROPPED = "negative phrases left out: NegPiP is off, and Ideogram 4 would read them as words to draw"
 

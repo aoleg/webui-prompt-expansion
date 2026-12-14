@@ -2,9 +2,10 @@
 before it is encoded."""
 
 import os
+import sys
 
 import gradio as gr
-from lib_prompt_expansion import encode_once
+from lib_prompt_expansion import encode_once, expandnow
 from lib_prompt_expansion import fetch as head_fetch
 from lib_prompt_expansion import magic as magic_prompt
 from lib_prompt_expansion import magicfetch
@@ -315,6 +316,16 @@ class PromptExpansionScript(scripts.Script):
                 value=0.0,
                 elem_id=self.elem_id("variety"),
             )
+            # Expand now: the expansion written into the prompt box before the job (expandnow.py). The mark and the
+            # typed prompt are hidden values of the page, never kept in the browser
+            with gr.Row():
+                expand_now = gr.Button(value="Expand now", elem_id=self.elem_id("expand_now"), scale=2)
+                restore = gr.Button(value="Restore", elem_id=self.elem_id("restore"), scale=1)
+            expand_note = gr.Markdown("", elem_id=self.elem_id("expand_note"))
+            expanded = gr.Textbox(value="", visible=False, elem_id=self.elem_id("expanded"))
+            typed = gr.Textbox(value="", visible=False, elem_id=self.elem_id("typed"))
+            for component in (expanded, typed):
+                component.do_not_save_to_config = True
             with gr.Accordion("Advanced", open=False, elem_id=self.elem_id("advanced")):
                 with gr.Row():
                     do_sample = gr.Checkbox(label="Sampling", info="Off: always the most likely word, one text for equal prompts", value=True, elem_id=self.elem_id("sampling"))
@@ -428,9 +439,98 @@ class PromptExpansionScript(scripts.Script):
         random.click(fn=lambda: -1, inputs=[], outputs=[seed], show_progress=False)
         reuse.click(fn=lambda: -1 if substitute.last_start_seed is None else substitute.last_start_seed, inputs=[], outputs=[seed], show_progress=False)
 
+        # bound when the tab's output gallery is built (after_component): ImageStitch's panel comes after this one
+        panel_values = [writer, preset, instruction, words, seed, do_sample, temperature, top_p, max_tokens, rows, thinking, begin, variety, cutoff, min_p]
+        self.__dict__["pending"] = (expand_now, restore, expand_note, expanded, typed, panel_values)
+
         # newer controls come last: a call through the API that does not know them gets the checkpoint's text encoder,
-        # no Variety and the Top p cut-off
-        return [enabled, preset, instruction, words, seed, do_sample, temperature, top_p, max_tokens, rows, thinking, begin, encode_all, writer, variety, cutoff, min_p]
+        # no Variety, the Top p cut-off and no mark of Expand now
+        return [enabled, preset, instruction, words, seed, do_sample, temperature, top_p, max_tokens, rows, thinking, begin, encode_all, writer, variety, cutoff, min_p, expanded]
+
+    # --- Expand now
+
+    def after_component(self, component, **kwargs):
+        """The page's components the button reads: the prompt box, Width and Height, the img2img picture (the
+        background of its canvas, the first one after the canvas) and ImageStitch's switch and gallery."""
+        page = self.__dict__.setdefault("page", {})
+        elem_id = str(getattr(component, "elem_id", None) or "")
+        tab = "img2img" if self.is_img2img else "txt2img"
+        if elem_id in (f"{tab}_prompt", f"{tab}_width", f"{tab}_height"):
+            page[elem_id.split("_", 1)[1]] = component
+        elif elem_id == "img2img_image":
+            page["canvas"] = True
+        elif page.get("canvas") is True and "logical_image_background" in (getattr(component, "elem_classes", None) or []):
+            page["canvas"], page["picture"] = False, component
+        elif elem_id.startswith("input-accordion-") and elem_id.endswith("-checkbox"):
+            page["last switch"] = component
+        elif "imagestitch" in elem_id.replace("_", "").lower() and elem_id.endswith("ref_latent"):
+            page["stitch"], page["stitch on"] = component, page.get("last switch")
+        elif elem_id == f"{tab}_gallery" and self.__dict__.get("pending"):
+            # every script panel of the tab is built by now
+            pending, self.__dict__["pending"] = self.__dict__["pending"], None
+            self.bind_expand_now(*pending)
+
+    def bind_expand_now(self, expand_now, restore, note, expanded, typed, panel_values):
+        page = self.__dict__.get("page", {})
+        prompt, width, height = page.get("prompt"), page.get("width"), page.get("height")
+        if prompt is None:
+            expand_now.interactive = restore.interactive = False
+            return
+        sizes = [box for box in (width, height) if box is not None]
+        pictures = [box for box in (page.get("picture"),) if box is not None and self.is_img2img]
+        stitch = [box for box in (page.get("stitch on"), page.get("stitch")) if box is not None] if page.get("stitch on") is not None else []
+        layout = (len(sizes), len(pictures), len(stitch))
+
+        def run(*values):
+            from modules import call_queue
+
+            return call_queue.wrap_queued_call(lambda: self.expand_now(layout, *values))()
+
+        expand_now.click(fn=run, inputs=[prompt, typed, expanded, *sizes, *pictures, *stitch, *panel_values], outputs=[prompt, expanded, typed, note])
+
+        def back(kept, current):
+            box, mark, held = expandnow.restored(kept, current)
+            return box, mark, held, "" if box == current else "The typed prompt is back."
+
+        restore.click(fn=back, inputs=[typed, prompt], outputs=[prompt, expanded, typed, note], show_progress=False)
+
+    def expand_now(self, layout, prompt, kept, mark, *values):
+        """The button: the expansion of the typed prompt (of the prompt kept from the last press, while the box holds
+        what the button wrote), into the prompt box."""
+        sizes, pictures, stitch = layout
+        values = list(values)
+        width, height = (values[:2] + [None, None])[:2] if sizes == 2 else (None, None)
+        values = values[sizes:]
+        picture = values[0] if pictures else None
+        values = values[pictures:]
+        stitched = []
+        if stitch and values[0] and values[1]:
+            stitched = [item[0] if isinstance(item, (tuple, list)) else item for item in values[1]]
+        values = values[stitch:]
+        source = kept if expandnow.marked(mark) and kept else prompt
+        if not str(source or "").strip():
+            return gr.skip(), gr.skip(), gr.skip(), "The prompt box is empty."
+        job, settings = None, None
+        console = expandnow.Console(sys.stdout)
+        with console.listening():
+            try:
+                from modules import sd_models
+
+                model = sd_models.forge_model_reload()[0]
+                job = expandnow.job(source, width, height, model, picture, stitched)
+                writer, preset, instruction, words, seed, do_sample, temperature, top_p, max_tokens, rows, thinking, begin, variety, cutoff, min_p = values
+                settings = self.settings_for(job, preset, instruction, words, seed, do_sample, temperature, top_p, max_tokens, rows, thinking, begin, writer, variety, cutoff, min_p)
+                if settings is not None:
+                    weights = getattr(shared.opts, "emphasis", "Original") != "None"
+                    report = substitute.expand(job, settings, state=shared.state, comments_follow=False, weights=weights)
+                    print(f"[{TITLE}] {report.line()}")
+            except Exception as problem:  # noqa: BLE001 - the prompt box keeps what it has
+                print(f"[{TITLE}] Expand now failed: {problem}")
+                return gr.skip(), gr.skip(), gr.skip(), console.last()
+        text = expandnow.written(job, source) if settings is not None else None
+        if text is None:
+            return gr.skip(), gr.skip(), gr.skip(), console.last("The prompt stayed as typed.")
+        return text, text, source, f"{console.last()} The next job uses this text as it stands; Restore brings back the typed prompt."
 
     @staticmethod
     def warn_tags(p):
@@ -512,25 +612,23 @@ class PromptExpansionScript(scripts.Script):
         for note in notes:
             print(f"[{TITLE}] {note[0].upper()}{note[1:]}.")
 
-    def process(self, p, enabled=False, preset=None, instruction="", words=0, seed=-1, do_sample=True, temperature=0.6, top_p=0.8, max_tokens=512, rows=10, thinking=False, begin=False, encode_all=True, writer=None, variety=0.0, cutoff=TOP_P, min_p=0.05, *_):
-        self.keep_typed_json(p)
-        if not enabled:
-            return
-        self.warn_tags(p)
+    def settings_for(self, p, preset, instruction, words, seed, do_sample, temperature, top_p, max_tokens, rows, thinking, begin, writer, variety, cutoff, min_p):
+        """The expansion settings of the panel for this job, or None when its prompts are used as typed (the console
+        says why). Used by process() and by Expand now."""
         instruction = (instruction or "").strip()
         writer_file, magic_lora = "", ""
         if is_magic(writer):
             magic_lora = self.magic_file(p, writer)
             if not magic_lora:
-                return
+                return None
         elif not instruction:
             print(f"[{TITLE}] The expansion prompt is empty; the prompts are used as typed.")
-            return
+            return None
         elif writer and writer != OWN_ENCODER:
             writer_file = writer_files()[0].get(writer)
             if not writer_file:
                 print(f"[{TITLE}] The writer \"{writer}\" is not in the text encoder folders any more; the prompts are used as typed. Choose another writer in the panel.")
-                return
+                return None
 
         presets = preset_files.load()
         chosen = preset_files.find(presets, preset)
@@ -551,6 +649,19 @@ class PromptExpansionScript(scripts.Script):
             magic_lora=magic_lora,
             variety=max(0.0, min(1.0, float(variety or 0.0))),
         )
+        return settings
+
+    def process(self, p, enabled=False, preset=None, instruction="", words=0, seed=-1, do_sample=True, temperature=0.6, top_p=0.8, max_tokens=512, rows=10, thinking=False, begin=False, encode_all=True, writer=None, variety=0.0, cutoff=TOP_P, min_p=0.05, expanded="", *_):
+        self.keep_typed_json(p)
+        if not enabled:
+            return
+        if expandnow.marked(expanded):
+            print(f"[{TITLE}] The prompt box holds what Expand now wrote: the prompts are used as they stand (Restore brings back the typed prompt).")
+            return
+        self.warn_tags(p)
+        settings = self.settings_for(p, preset, instruction, words, seed, do_sample, temperature, top_p, max_tokens, rows, thinking, begin, writer, variety, cutoff, min_p)
+        if settings is None:
+            return
 
         later = self.scripts_after_me(p)
         comments_follow = "ScriptComments@comments.py" in later and bool(getattr(shared.opts, "enable_prompt_comments", False))

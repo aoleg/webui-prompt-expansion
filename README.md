@@ -1,6 +1,6 @@
 # Prompt Expansion for Forge Neo
 
-![Version 1.1.0](https://img.shields.io/badge/version-1.1.0-blue)
+![Version 1.2.0](https://img.shields.io/badge/version-1.2.0-blue)
 
 Newer image models work best with long, concrete prompts: every shop with a name on its sign, every bus with a route, the light coming from somewhere. This extension writes that prompt for you, and it uses the model you already have loaded to do it.
 
@@ -19,6 +19,11 @@ a bus stop on a rainy street at night, featuring a translucent yellow plastic sh
 ```
 
 ## What's New
+
+**1.2.0**
+
+- **Expand now.** A button in the panel writes the expansion into the prompt box before you generate, with the panel's seed, for every writer and preset; for an edit on Ideogram 4.6 dev it reads the img2img picture and ImageStitch's. Read it, change it, and generate: a job whose prompt the button wrote is not expanded again. **Restore** brings back the prompt you typed. See [Use](#use)
+- **Writing on smaller GPUs.** A text encoder that does not fit on the GPU whole used to write from RAM, several times slower. Now its word table and, without pictures, its vision tower stay in RAM while it writes, so its layers fit: with about 8 GB free, Magic Prompt on Qwen3-VL 8B int8 wrote a caption in 22 to 28 s instead of 162 s, four in 32 s instead of 409 s. Where the encoder fits nothing changes. See [Speed and memory](#speed-and-memory). The idea is from eduardoabreu81's [Ideogram for Forge Neo](https://github.com/eduardoabreu81/ideogram-forge-neo)
 
 **1.1.0**
 
@@ -287,6 +292,8 @@ Open the **Prompt Expansion** panel in txt2img or img2img, tick **Enable**, and 
 - **Variety**: 0 is off. Above 0, each further picture of the same prompt in a job avoids the details the earlier ones already used: another colour, another place, another route number. The first picture keeps the writer's usual choices. 0.5 is a good start (see [Variety](#variety) below).
 - **Advanced**: sampling on or off, temperature, the cut-off (Top p or Min p), the token limit, how many prompts are written side by side, thinking, and whether all prompts of a job are encoded at once.
 
+**Expand now** writes the expansion into the prompt box at once, without generating, and **Restore** brings back the prompt you typed. It uses the panel as it is: the writer, the preset, the seed (with -1 a random one each time), and for an edit on Ideogram 4.6 dev the img2img picture at its own size and ImageStitch's pictures. A job whose prompt the button wrote uses the prompt box as it stands, also after you change it by hand, and writes one prompt for the whole batch; a typed prompt gets an expansion per image as before. Pressing the button again expands your typed prompt again; with the seed at -1 that gives another text. The typed prompt is kept in the page only: reloading the page forgets it, and nothing is stored in the browser.
+
 Every image of a batch gets its own expansion, so one typed prompt gives a varied batch. The console shows one line per job, for example `[Prompt Expansion] 8 of 8 prompts expanded by Qwen3-VL 4B in 9.7 s, seeds from 1234`.
 
 ## Presets
@@ -383,7 +390,17 @@ A text is written one token at a time, and every token is a trip through the who
 - **A recorded step.** When the encoder has read your prompt, one such trip is recorded as a CUDA graph and replayed for every further token. The GPU is then busy all the time. The numbers are the same as without it; on Qwen3.5 the last bit of rounding can differ, which changes a word now and then, as another seed would.
 - **The int8 kernel.** Forge runs an int8 text encoder by converting each weight to bf16 on every call, which is right for the conditioning and slow for writing. While a text is written, int8 ConvRot encoders go through the int8 kernel that Forge uses in its int8 image models, which reads the weights as they are stored. The activations are quantised as well, so the wording of an expansion comes out slightly different: measured with the same text fed to both, the next word was the same in 95 to 98 places of 100, and elsewhere it was the other path's second choice. The conditioning of your image is not affected, because Forge encodes the finished prompts its own way.
 
-Both stand down by themselves, with one line in the console, where they cannot be used: the recorded step needs a CUDA GPU with the whole text encoder on it. With Forge's `--cuda-stream` the side streams are switched off while a text is written (nothing is being moved then) and on again after. The job's console line gives the speed in tokens a second, and says "written token by token" with the reason when the recorded step could not be used. Both can be switched off under **Settings > Prompt Expansion**. An *Expansion seed* gives the same text again only with the same two settings.
+**On a smaller GPU.** When the text encoder does not fit on the GPU whole, Forge keeps some of its layers in RAM and brings them over for every token, and the recorded step cannot be used. The extension then leaves the encoder's word table in RAM (1.2 GB for Qwen3-VL 8B in bf16, 0.6 GB in int8), looks up the rows each token needs there, and, for a request without pictures, leaves the vision tower (0.6 GB) out too, so that the layers fit. Both go back when the prompts are written. Simulated on the RTX 5090 with Forge's `--reserve-vram`, Magic Prompt with Qwen3-VL 8B int8 ConvRot and Ideogram 4.6 dev loaded (no smaller card was available to test):
+
+| GPU memory free | One caption | Four captions |
+|---|---|---|
+| about 8 GB, before 1.2.0 | 162 s (7 tokens a second) | 409 s |
+| about 8 GB, 1.2.0 | 22 to 28 s (50 tokens a second) | 32 s |
+| about 12 GB, either version (the encoder fits) | 15 to 21 s (62 to 65 tokens a second) | 25 to 26 s |
+
+It stands down when a LoRA of the prompt patches the word table or the vision tower, and for an encoder whose output table is its word table. The console says when it is used, once.
+
+Both speed-ups stand down by themselves, with one line in the console, where they cannot be used: the recorded step needs a CUDA GPU with the whole layer stack on it. With Forge's `--cuda-stream` the side streams are switched off while a text is written (nothing is being moved then) and on again after. The job's console line gives the speed in tokens a second, and says "written token by token" with the reason when the recorded step could not be used. Both can be switched off under **Settings > Prompt Expansion**. An *Expansion seed* gives the same text again only with the same two settings.
 
 ## What to expect from each encoder
 
@@ -412,5 +429,7 @@ No refusals were seen with ordinary prompts. A stock model may still decline som
 ## Credits
 
 Magic Prompt is Ideogram's work. From [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev): the magic-prompt LoRA weights, under the Ideogram 4.6 Non-Commercial licence. From Ideogram 4.6's [inference code](https://github.com/ideogram-oss/ideogram4.6): the two-call pipeline that writes a brief and then the caption from it, the sampling settings, and the rules of the caption format that `jsoncaption.py` follows. The LoRA's system prompts are Ideogram's as well; their text is included as [ComfyUI](https://github.com/Comfy-Org/ComfyUI) publishes it (GPL-3.0, see [NOTICE](NOTICE)). This extension is an unofficial community project, not affiliated with, sponsored by or endorsed by Ideogram.
+
+Leaving the word table and the vision tower in RAM on a smaller GPU is an idea of eduardoabreu81's [Ideogram for Forge Neo](https://github.com/eduardoabreu81/ideogram-forge-neo).
 
 The idea of using the image model's own text encoder for prompt expansion comes from [ComfyUI-SingleEncoderEnhancer](https://github.com/Magirad/ComfyUI-SingleEncoderEnhancer); the sentence trimming is adapted from it. The sampling filters follow ComfyUI's text generation. Both are GPL-3.0, and so is this extension. See [LICENSE](LICENSE).

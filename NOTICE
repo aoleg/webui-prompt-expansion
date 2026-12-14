@@ -17,4 +17,9 @@ The weights of the magic-prompt LoRA are not part of this extension. They are Id
 Non-Commercial licence
 (https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL).
 
+The lean loading of a text encoder that does not fit on the GPU (lib_prompt_expansion/lean.py: the word table left
+in RAM behind a stand-in without parameters, the vision tower left out) takes its idea from Ideogram for Forge Neo
+(https://github.com/eduardoabreu81/ideogram-forge-neo, forge_ideogram/native/magic_prompt.py), Copyright 2026
+eduardoabreu81, GNU Affero General Public License v3.0. The code here was written for this extension's writer.
+
 This is an unofficial community project, not affiliated with, sponsored by or endorsed by Ideogram.

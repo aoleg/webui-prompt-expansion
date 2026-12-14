@@ -7,7 +7,7 @@ from typing import Callable, Optional, Sequence, Union
 import torch
 from backend import memory_management
 
-from . import int8kernel
+from . import int8kernel, lean
 from .adapters import Adapter, plain
 from .generator import Head, encoder_device, execution_dtype, generate_batch
 from .sampling import SamplingOptions
@@ -41,13 +41,35 @@ def split_reasoning(raw: str, thinking: bool) -> str:
     return raw.strip()
 
 
+_said_lean: set = set()
+
+
+def _say_lean(fits: bool, pictures: bool) -> None:
+    """One console line per kind of lean loading (lean.py)."""
+    key = (fits, pictures)
+    if key in _said_lean:
+        return
+    _said_lean.add(key)
+    kept = "its word table" if pictures else "its word table and vision tower"
+    if fits:
+        print(f"[Prompt Expansion] The text encoder does not fit on the GPU whole: {kept} stay in RAM while it writes, "
+              "and its layers fit.")
+    else:
+        print(f"[Prompt Expansion] The text encoder does not fit on the GPU whole: {kept} stay in RAM while it writes, "
+              "and still not all of its layers fit; writing is slower.")
+
+
 class Writer:
     """Use as a context manager around all requests of one job: the head is built once and released at the end."""
 
-    def __init__(self, adapter: Adapter, lora=None):
-        """lora: a magiclora.MagicLora to add to the language model for this session (Ideogram's Magic Prompt), or None."""
+    def __init__(self, adapter: Adapter, lora=None, pictures: bool = True):
+        """lora: a magiclora.MagicLora to add to the language model for this session (Ideogram's Magic Prompt), or None.
+        pictures: whether requests of this session may show pictures; without them a text encoder that does not fit
+        on the GPU leaves its vision tower in RAM too (lean.py)."""
         self.adapter = adapter
         self.lora = lora
+        self.pictures = pictures
+        self._lean: Optional[lean.Lean] = None
         self.head: Optional[Head] = None
         self._mode = None
         self._kernel: Optional[list] = None  # the layers switched to the int8 kernel; None = not decided yet
@@ -65,6 +87,10 @@ class Writer:
         try:
             if self.adapter.patcher is not None:
                 memory_management.load_model_gpu(self.adapter.patcher)
+                device = getattr(self.adapter.patcher, "load_device", None)
+                self._lean = lean.Lean(self.adapter, self.pictures, device) if device is not None else None
+                if self._lean is not None and self._lean.enter(memory_management.load_model_gpu):
+                    _say_lean(self._lean.fits(), self.pictures)
             self.head = Head(self.adapter.transformer, self.adapter.tied, head_file=self.adapter.head_file)
         except BaseException:
             self._leave()
@@ -90,7 +116,12 @@ class Writer:
                 self.head.release()
                 self.head = None
             self._seen = {}
-            self._leave()
+            try:
+                if self._lean is not None:
+                    self._lean.leave()
+            finally:
+                self._lean = None
+                self._leave()
         return False
 
     def write_many(

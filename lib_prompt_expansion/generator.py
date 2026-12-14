@@ -62,8 +62,11 @@ def execution_dtype(device: torch.device) -> torch.dtype:
 
 
 def encoder_device(transformer) -> torch.device:
-    # the same rule the encode path uses (SDClipModel.forward)
-    return transformer.get_input_embeddings().weight.device
+    # the same rule the encode path uses (SDClipModel.forward), and the device a word table kept in RAM sends its rows
+    # to (lean.py)
+    from .lean import device_of
+
+    return device_of(transformer.get_input_embeddings())
 
 
 class Decoder:

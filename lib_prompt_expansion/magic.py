@@ -100,7 +100,11 @@ def negpip_on(p) -> bool:
 
 def stitched(p) -> list:
     """ImageStitch's pictures for this job (PIL, in its order) when it is on, read from its own arguments, so the
-    answer does not depend on whether it has run yet; [] when it is off or not there."""
+    answer does not depend on whether it has run yet; [] when it is off or not there. A job made by Expand now
+    carries the pictures of the page's ImageStitch itself (expandnow.job)."""
+    given = getattr(p, "prompt_expansion_stitched", None)
+    if given is not None:
+        return list(given)
     runner = getattr(p, "scripts", None)
     for script in list(getattr(runner, "alwayson_scripts", None) or []):
         try:
@@ -516,7 +520,7 @@ def _write(settings, state, adapter, lora, writer_factory, report, stages, ratio
     started = time.perf_counter()
     once = attempt_edit if edit_call else attempt
     try:
-        with writer_factory(adapter, lora=lora) as session:
+        with writer_factory(adapter, lora=lora, pictures=edit_call) as session:
             done = once(session, todo, 0)
             again = [row for row in todo if done[row] is None]
             if again and not interrupted:

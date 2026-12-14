@@ -140,6 +140,11 @@ class Step:
         self.decoder = decoder
         device, rows, capacity, length = decoder.device, decoder.rows, decoder.capacity, decoder.length
         self.tokens = torch.zeros((rows, 1), dtype=torch.long, device=device)
+        # a word table kept in RAM (lean.py) is looked up before each replay, outside the recording: a lookup in RAM
+        # cannot be recorded. The recording then starts from this buffer of the tokens' rows
+        self.rows_in = None
+        if getattr(decoder.embed, "in_ram", False):
+            self.rows_in = torch.zeros((rows, 1, decoder.config.hidden_size), dtype=decoder.dtype, device=device)
         self.position = torch.full((1,), length, dtype=torch.long, device=device)
         # everything not written yet is hidden; so are the pad positions, for the whole pass
         self.mask = torch.full((rows, 1, 1, capacity), decoder.low, dtype=decoder.dtype, device=device)
@@ -197,7 +202,16 @@ class Step:
 
     def load(self, tokens: list[int]):
         self.tokens.copy_(torch.tensor(tokens, dtype=torch.long).unsqueeze(1))
+        if self.rows_in is not None:
+            self.rows_in.copy_(self.decoder.embed(torch.tensor(tokens, dtype=torch.long).unsqueeze(1)))
         self.mask.index_fill_(3, self.position, 0.0)
+
+    def embedded(self) -> torch.Tensor:
+        """The rows of the step's tokens, in the stack's dtype: looked up inside the recording, or, for a word table
+        kept in RAM, read from the buffer load() fills."""
+        if self.rows_in is not None:
+            return self.rows_in
+        return self.decoder.embed(self.tokens).to(self.decoder.dtype)
 
     def record(self, expected: torch.Tensor, saved):
         """Record the step and replay it once for the token the decoder has just written.
@@ -267,7 +281,7 @@ class LlamaStep(Step):
     def compute(self):
         decoder = self.decoder
         stack, rows = decoder.stack, decoder.rows
-        x = decoder.embed(self.tokens).to(decoder.dtype)
+        x = self.embedded()
         if getattr(stack, "normalize_in", False):
             x = x * (decoder.config.hidden_size**0.5)
         rope = self.rope.index_select(2, self.position)
@@ -328,7 +342,7 @@ class Qwen35Step(Step):
     def compute(self):
         decoder = self.decoder
         stack = decoder.stack
-        x = decoder.embed(self.tokens).to(decoder.dtype)
+        x = self.embedded()
         rope = self.rope.index_select(2, self.position)
         for index, (layer, state) in enumerate(zip(stack.layers, decoder.state)):
             hidden = layer.input_layernorm(x)
